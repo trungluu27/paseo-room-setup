@@ -18,6 +18,10 @@ npm_bin="${PASEO_NPM_BIN:-npm}"
 coordinator_managed="${PASEO_COORDINATOR_MANAGED:-0}"
 require_command git
 require_command "$npm_bin"
+# Debian/Ubuntu's packaged npm 9.2.0 rejects Paseo's lockfile with EUSAGE.
+npm_version=$("$npm_bin" --version 2>/dev/null || true)
+[[ "${npm_version%%.*}" =~ ^[0-9]+$ && "${npm_version%%.*}" -ge 10 ]] || \
+  die "Paseo needs npm >= 10 (found ${npm_version:-unknown} at $(command -v "$npm_bin")); run: npm install -g npm@10"
 [[ "$verified_commit" =~ ^[0-9a-f]{40}$ ]] || die "invalid audited Paseo commit: $verified_commit"
 [[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Paseo release tag must be stable vMAJOR.MINOR.PATCH"
 remote_refs=$(git ls-remote "$source_url" "refs/tags/$release_tag" "refs/tags/$release_tag^{}")

@@ -10,7 +10,10 @@ room:     model instructions and workspace protocol reference
 
 The model catalog is queried from the installed Codex CLI. Every model has
 `multi_agent_version` set to `null`, and the generated config disables native
-agents. Paseo therefore owns exactly the supervisor/lead/peer topology. The
+agents. Every Claude runtime (Supervisor, Lead, Peer) denies the equivalent Claude Code tools
+(`Agent`, `Task`, `Workflow`, `TeamCreate`, `TeamDelete`, `SendMessage`,
+`RemoteTrigger`, `CronCreate`, `ScheduleWakeup`) in its generated
+`settings.json`. Paseo therefore owns exactly the supervisor/lead/peer topology. The
 generator never prunes sibling directories or private files, so existing
 operator state remains outside the active lifecycle.
 

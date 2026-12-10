@@ -12,7 +12,7 @@ remove_if_managed() {
   local source_path="$1"
   local target_path="$2"
   local temporary
-  [[ -f "$target_path" ]] || return
+  [[ -f "$target_path" ]] || return 0
   temporary=$(mktemp "${TMPDIR:-/tmp}/codex-room-uninstall.XXXXXX")
   render_home_tokens "$source_path" "$temporary"
   if ! cmp -s "$temporary" "$target_path"; then
@@ -46,11 +46,16 @@ while IFS='|' read -r source target; do
 done <<'EOF'
 .config/codex-room/model-instructions.md|.config/codex-room/model-instructions.md
 .config/codex-room/overlays/supervisor.config.toml|.config/codex-room/overlays/supervisor.config.toml
-.config/codex-room/overlays/lead.config.toml|.config/codex-room/overlays/lead.config.toml
+.config/codex-room/overlays/supervisor.claude.json|.config/codex-room/overlays/supervisor.claude.json
+.config/codex-room/overlays/lead.claude.json|.config/codex-room/overlays/lead.claude.json
+.config/codex-room/overlays/lead.claude.md|.config/codex-room/overlays/lead.claude.md
 .config/codex-room/overlays/peer.config.toml|.config/codex-room/overlays/peer.config.toml
+.config/codex-room/overlays/peer.claude.json|.config/codex-room/overlays/peer.claude.json
 .config/codex-room/workflow/WORKSPACE_PROTOCOL.md|.config/codex-room/workflow/WORKSPACE_PROTOCOL.md
 .local/bin/codex-room|.local/bin/codex-room
 .local/bin/codex-room-sync|.local/bin/codex-room-sync
+.local/bin/claude-room|.local/bin/claude-room
+.local/bin/claude-room-sync|.local/bin/claude-room-sync
 .local/bin/paseo-local-update|.local/bin/paseo-local-update
 .paseo/config.json.template|.paseo/config.json
 EOF
@@ -59,4 +64,4 @@ remove_managed_paseo_link
 
 log "UNINSTALL_COMPLETE"
 log "backup=$backup_root"
-log "Generated ~/.codex-runtime and Paseo state were preserved."
+log "Generated ~/.codex-runtime, ~/.claude-runtime and Paseo state were preserved."

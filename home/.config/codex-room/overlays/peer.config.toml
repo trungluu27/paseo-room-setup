@@ -55,6 +55,13 @@ even when Human permits proceeding. Identify usable downstream inputs and
 material differences from the brief; keep evidence accessible beyond the
 current session without exposing private data.
 
+When writing in a Git worktree, keep the recovery checkpoint at
+`$(git rev-parse --git-path codex-room/progress.md)` as the shared contract
+describes, updating it after each meaningful step and before long-running
+commands. When a brief makes you the replacement for a Peer that stopped for a
+provider reason, read that checkpoint, `git status`, and the diff before new
+work, repeat any unverified step, and take over the same write scope.
+
 Do not spawn, manage, or coordinate other agents, infer room topology, or
 accept your own difficult change. Tests and completion messages are evidence;
 Lead decides technical acceptance. Wait for events and requested decisions

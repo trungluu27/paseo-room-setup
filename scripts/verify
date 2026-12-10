@@ -36,9 +36,12 @@ if [[ "$mode" == source ]]; then
   workflow_root="$REPO_ROOT/home/.config/codex-room/workflow"
   sync_path="$REPO_ROOT/home/.local/bin/codex-room-sync"
   launcher_path="$REPO_ROOT/home/.local/bin/codex-room"
+  claude_sync_path="$REPO_ROOT/home/.local/bin/claude-room-sync"
+  claude_launcher_path="$REPO_ROOT/home/.local/bin/claude-room"
   obsolete_paths=(
     "$overlays_root/review.config.toml"
     "$overlays_root/harness.config.toml"
+    "$overlays_root/lead.config.toml"
     "$REPO_ROOT/home/.config/codex-room/paseo.phase2-coexist.candidate.json.template"
     "$REPO_ROOT/home/.config/codex-room/paseo.phase2-hard-cut.candidate.json.template"
     "$REPO_ROOT/home/.local/bin/codex-room-hard-cut"
@@ -50,9 +53,12 @@ else
   workflow_root="$HOME/.config/codex-room/workflow"
   sync_path="$HOME/.local/bin/codex-room-sync"
   launcher_path="$HOME/.local/bin/codex-room"
+  claude_sync_path="$HOME/.local/bin/claude-room-sync"
+  claude_launcher_path="$HOME/.local/bin/claude-room"
   obsolete_paths=(
     "$overlays_root/review.config.toml"
     "$overlays_root/harness.config.toml"
+    "$overlays_root/lead.config.toml"
     "$HOME/.config/codex-room/paseo.phase2-coexist.candidate.json"
     "$HOME/.config/codex-room/paseo.phase2-hard-cut.candidate.json"
     "$HOME/.local/bin/codex-room-hard-cut"
@@ -64,12 +70,18 @@ check "Paseo config exists" test -f "$config_template"
 check "Paseo config is valid JSON" jq -e . "$config_template"
 check "room sync exists" test -f "$sync_path"
 check "room launcher is executable" test -x "$launcher_path"
+check "Claude room sync exists" test -f "$claude_sync_path"
+check "Claude room launcher is executable" test -x "$claude_launcher_path"
 check "workspace protocol exists" test -f "$workflow_root/WORKSPACE_PROTOCOL.md"
 check "Paseo provenance manifest exists" test -f "$REPO_ROOT/paseo/source.toml"
 
-for role in supervisor lead peer; do
+for role in supervisor peer; do
   check "$role overlay exists" test -f "$overlays_root/$role.config.toml"
 done
+for role in supervisor lead peer; do
+  check "$role Claude settings overlay exists" test -f "$overlays_root/$role.claude.json"
+done
+check "lead Claude instructions exist" test -f "$overlays_root/lead.claude.md"
 path_is_absent() {
   [[ ! -e "$1" && ! -L "$1" ]]
 }
@@ -86,7 +98,7 @@ preserved_obsolete_path() {
   local digest
   local expected_mode
   case "${1#$HOME/}" in
-    .config/codex-room/overlays/review.config.toml|.config/codex-room/overlays/harness.config.toml|.config/codex-room/paseo.phase2-coexist.candidate.json|.config/codex-room/paseo.phase2-hard-cut.candidate.json)
+    .config/codex-room/overlays/review.config.toml|.config/codex-room/overlays/harness.config.toml|.config/codex-room/overlays/lead.config.toml|.config/codex-room/paseo.phase2-coexist.candidate.json|.config/codex-room/paseo.phase2-hard-cut.candidate.json)
       expected_mode=600 ;;
     .local/bin/codex-room-hard-cut|.local/bin/codex-review-apply)
       expected_mode=700 ;;
@@ -115,6 +127,8 @@ PY
       [[ "$digest" != bd6658ce6fbd53a6904e41752f31493fea77ae76b974cde881dc254b89aa9e94 ]] ;;
     .config/codex-room/overlays/harness.config.toml)
       [[ "$digest" != f963efcd545237153ac33382c12930df97afc50b08712751f442e80c6f502889 ]] ;;
+    .config/codex-room/overlays/lead.config.toml)
+      [[ "$digest" != fa15680d61b98dacc7eebf41576b6430959b71a897f178a7c295af4534d4e8dc ]] ;;
     .config/codex-room/paseo.phase2-coexist.candidate.json)
       [[ "$digest" != "$(historical_rendered_digest "$REPO_ROOT/paseo/legacy/paseo.phase2-coexist.candidate.json.template")" ]] ;;
     .config/codex-room/paseo.phase2-hard-cut.candidate.json)
@@ -168,28 +182,56 @@ rejects_legacy_role() {
 check "launcher rejects Review role" rejects_legacy_role review
 check "launcher rejects Harness role" rejects_legacy_role harness
 check "launcher has one public role route" bash -c '! grep -Fq -- "--resolve-evidence-home" "$1"' bash "$launcher_path"
+check "Codex launcher rejects the Claude-owned Lead role" rejects_legacy_role lead
+rejects_claude_role() {
+  ! "$claude_launcher_path" "$1" >/dev/null 2>&1
+}
+for non_claude_role in review harness; do
+  check "Claude launcher rejects $non_claude_role role" rejects_claude_role "$non_claude_role"
+done
 
 check "Human authority is explicit" grep -Fq "Human owns product goals" "$workflow_root/WORKSPACE_PROTOCOL.md"
 check "Lead acceptance is explicit" grep -Fq "explicitly accepts or rejects" "$workflow_root/WORKSPACE_PROTOCOL.md"
 check "parallel work requires ready inputs and separate scopes" grep -Fq "only with verified, accepted inputs and separate write scopes" "$workflow_root/WORKSPACE_PROTOCOL.md"
 check "each moving write scope has one owner" grep -Fq "Give every moving write scope one owner" "$workflow_root/WORKSPACE_PROTOCOL.md"
 check "Peer challenge signals are explicit" grep -Fq "REOPEN_REQUEST" "$workflow_root/WORKSPACE_PROTOCOL.md"
+check "Peer checkpoint stays out of commits" grep -Fq 'git rev-parse --git-path codex-room/progress.md' "$workflow_root/WORKSPACE_PROTOCOL.md"
+check "provider handoff keeps one writer" grep -Fq "creates one replacement Peer on the other provider" "$workflow_root/WORKSPACE_PROTOCOL.md"
 check "event-driven waiting is explicit" grep -Fq "repeatedly polling unchanged state" "$workflow_root/WORKSPACE_PROTOCOL.md"
 
 for active_contract in \
   "$workflow_root/WORKSPACE_PROTOCOL.md" \
   "$overlays_root/supervisor.config.toml" \
-  "$overlays_root/lead.config.toml" \
+  "$overlays_root/lead.claude.md" \
   "$overlays_root/peer.config.toml"; do
   for forbidden in "PARALLEL_CHECK" "multiple-writer" "OCR Review" "Better Harness" "workflow pilot"; do
     check "active contract omits $forbidden" bash -c '! grep -Fqi -- "$1" "$2"' bash "$forbidden" "$active_contract"
   done
 done
 
-check "exactly three derived Codex providers" jq -e '
+check "exactly two derived Codex providers" jq -e '
   [.agents.providers | keys[] | select(startswith("codex-"))] |
-  sort == ["codex-lead", "codex-peer", "codex-supervisor"]
+  sort == ["codex-peer", "codex-supervisor"]
 ' "$config_template"
+check "exactly three Claude room providers" jq -e '
+  [.agents.providers | keys[] | select(startswith("claude-"))] |
+  sort == ["claude-lead", "claude-peer", "claude-supervisor"]
+' "$config_template"
+for role in supervisor lead peer; do
+  check "Claude $role provider launches the Claude room" jq -e --arg role "$role" '
+    .agents.providers["claude-" + $role] as $provider |
+    $provider.extends == "claude" and
+    ($provider.command | (.[0] | endswith("/.local/bin/claude-room")) and .[1] == $role and
+      # Claude in Chrome acts in the signed-in Chrome of the operator: Supervisor/Lead only, never Peer.
+      .[2:] == (if $role == "peer" then [] else ["--chrome"] end)) and
+    ($provider.env.CLAUDE_CONFIG_DIR | endswith("/.claude-runtime/" + $role))
+  ' "$config_template"
+  check "Claude $role provider disallows native agent tools" jq -e --arg role "$role" '
+    .agents.providers["claude-" + $role].disallowedTools as $denied |
+    ["Agent", "Task", "Workflow", "TeamCreate", "TeamDelete", "SendMessage", "RemoteTrigger", "CronCreate", "ScheduleWakeup"] |
+    all(.[]; . as $tool | $denied | index($tool) != null)
+  ' "$config_template"
+done
 check "exact Paseo tool boundary" jq -e -f "$REPO_ROOT/scripts/lib/paseo-tools.jq" "$config_template"
 
 # Parse TOML, rather than matching text that might occur in instructions/tables.
@@ -205,6 +247,38 @@ fi
 [[ -n "$toml_python" ]] || die "model alignment requires Python 3.11+ with tomllib; set CODEX_ROOM_TOML_PYTHON"
 require_command "$toml_python"
 alignment_args=("$config_template" "$overlays_root")
+# The Claude runtime is regenerated by claude-room on every launch. Prove that
+# generation in disposable state instead of requiring or touching a live one.
+claude_probe_root=$(mktemp -d "${TMPDIR:-/tmp}/claude-room-verify.XXXXXX")
+trap 'rm -rf "$claude_probe_root"' EXIT
+claude_probe_generated=false
+if [[ "$mode" == source ]]; then
+  claude_probe_env=(CODEX_ROOM_CONFIG_HOME="$REPO_ROOT/home/.config/codex-room")
+else
+  claude_probe_env=()
+fi
+claude_probe_generated=true
+for role in supervisor lead peer; do
+  if env ${claude_probe_env[@]+"${claude_probe_env[@]}"} CLAUDE_ROOM_RUNTIME_ROOT="$claude_probe_root" "$claude_sync_path" "$role" >/dev/null 2>&1; then
+    log "OK    $role Claude runtime generates"
+  else
+    log "FAIL  $role Claude runtime generates"
+    failures=$((failures + 1))
+    claude_probe_generated=false
+    continue
+  fi
+  claude_probe="$claude_probe_root/$role"
+  check "$role Claude runtime denies native agent tools" jq -e '
+    .permissions.deny as $denied |
+    ["Agent", "Task", "Workflow", "TeamCreate", "TeamDelete", "SendMessage", "RemoteTrigger", "CronCreate", "ScheduleWakeup"] |
+    all(.[]; . as $tool | $denied | index($tool) != null)
+  ' "$claude_probe/settings.json"
+  role_title="$(tr '[:lower:]' '[:upper:]' <<<"${role:0:1}")${role:1}"
+  check "$role Claude runtime carries role instructions" grep -Fq "Room role: $role_title." "$claude_probe/CLAUDE.md"
+done
+if [[ "$claude_probe_generated" == true ]]; then
+  alignment_args+=(--claude-runtime-root "$claude_probe_root")
+fi
 if [[ "$mode" == installed ]]; then
   alignment_args+=(--runtime-root "${CODEX_ROOM_RUNTIME_ROOT:-$HOME/.codex-runtime}")
 fi
@@ -269,7 +343,7 @@ PY
   check "Paseo stable release tag" test "$(git -C "$paseo_checkout" rev-parse "refs/tags/$expected_paseo_tag^{commit}" 2>/dev/null || true)" = "$expected_paseo_commit"
   check "Paseo remote set" test "$(git -C "$paseo_checkout" remote)" = origin
   runtime_root="${CODEX_ROOM_RUNTIME_ROOT:-$HOME/.codex-runtime}"
-  for role in supervisor lead peer; do
+  for role in supervisor peer; do
     runtime="$runtime_root/$role"
     check "$role runtime config" test -f "$runtime/config.toml"
     check "$role native agent catalog" test -f "$runtime/model-catalog.no-native-agents.json"
@@ -298,8 +372,10 @@ if [[ "$live" == true ]]; then
   inventory_file=$(mktemp "${TMPDIR:-/tmp}/codex-room-provider-check.XXXXXX")
   if "$paseo_command" provider ls --host 127.0.0.1:6767 --json >"$inventory_file" 2>/dev/null; then
     check "exact live room provider inventory" jq -e '
-      [.[].provider | select(startswith("codex-"))] | sort ==
-      ["codex-lead", "codex-peer", "codex-supervisor"]
+      ([.[].provider | select(startswith("codex-"))] | sort ==
+        ["codex-peer", "codex-supervisor"]) and
+      ([.[].provider | select(startswith("claude-"))] | sort ==
+        ["claude-lead", "claude-peer", "claude-supervisor"])
     ' "$inventory_file"
   else
     log "FAIL  live Paseo provider inventory is unreachable"

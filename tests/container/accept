@@ -82,12 +82,24 @@ set -eu
 role_home=${CODEX_HOME:?CODEX_HOME is required}
 role=${role_home##*/}
 case "$role" in
-  supervisor|lead|peer) ;;
+  supervisor|peer) ;;
   *) echo "fake codex received unexpected CODEX_HOME: $role_home" >&2; exit 1 ;;
 esac
 printf '%s\n' "$role_home" >>"${CODEX_LAUNCH_LOG:?CODEX_LAUNCH_LOG is required}"
 EOF
 chmod 0755 "$fake_bin/codex"
+
+cat >"$fake_bin/claude" <<'EOF'
+#!/bin/sh
+set -eu
+role_home=${CLAUDE_CONFIG_DIR:?CLAUDE_CONFIG_DIR is required}
+case "${role_home##*/}" in
+  supervisor|lead|peer) ;;
+  *) echo "fake claude received unexpected CLAUDE_CONFIG_DIR: $role_home" >&2; exit 1 ;;
+esac
+printf '%s\n' "$role_home" >>"${CLAUDE_LAUNCH_LOG:?CLAUDE_LAUNCH_LOG is required}"
+EOF
+chmod 0755 "$fake_bin/claude"
 
 cat >"$fake_bin/verify-installed" <<'EOF'
 #!/usr/bin/env bash
@@ -100,7 +112,7 @@ cat >"$fake_bin/paseo-live" <<'EOF'
 #!/bin/sh
 set -eu
 if [ "${1:-}" = provider ] && [ "${2:-}" = ls ]; then
-  printf '%s\n' '[{"provider":"codex-lead"},{"provider":"codex-peer"},{"provider":"codex-supervisor"}]'
+  printf '%s\n' '[{"provider":"claude-lead"},{"provider":"claude-peer"},{"provider":"claude-supervisor"},{"provider":"codex-peer"},{"provider":"codex-supervisor"}]'
   exit 0
 fi
 exit 1
@@ -149,6 +161,7 @@ preserved_markers=(
 export HOME="$fake_home"
 export PATH="$fake_bin:$fake_home/.local/bin:$PATH"
 export CODEX_LAUNCH_LOG="$acceptance_root/codex-launches.log"
+export CLAUDE_LAUNCH_LOG="$acceptance_root/claude-launches.log"
 export CODEX_ROOM_MODEL_CATALOG="$fixture"
 export PASEO_SOURCE_URL=https://github.com/getpaseo/paseo.git
 export CODEX_ROOM_VERIFY_BIN="$fake_bin/verify-installed"
@@ -157,6 +170,9 @@ export npm_config_fund=false
 export npm_config_update_notifier=false
 export ELECTRON_SKIP_BINARY_DOWNLOAD=1
 export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+# Build native addons against the image's bundled Node headers instead of
+# downloading them from nodejs.org, which can stall npm ci indefinitely.
+export npm_config_nodedir=/usr/local
 
 "$source_root/install"
 snapshot_tree "$fake_home" >"$after_plan"
@@ -169,7 +185,7 @@ printf 'PUBLIC_INSTALL_PASS fresh\n'
 after_first_hashes=$(sha256sum "${preserved_markers[@]}")
 [[ "$after_first_hashes" == "$before_first_hashes" ]] || fail "fresh apply changed operator or legacy marker bytes"
 
-for role in supervisor lead peer; do
+for role in supervisor peer; do
   mkdir -p "$fake_home/.codex-runtime/$role/sessions"
   printf '%s\n' "{\"session\":\"active-$role\"}" \
     >"$fake_home/.codex-runtime/$role/sessions/live.jsonl"
@@ -201,9 +217,9 @@ grep -Fqx 'operator-customized review notes' \
 
 mapfile -t roles < <(find "$fake_home/.codex-runtime" -mindepth 1 -maxdepth 1 -type d \
   ! -name review ! -name harness -printf '%f\n' | LC_ALL=C sort)
-[[ "${roles[*]}" == "lead peer supervisor" ]] || fail "active runtime roles are not exactly lead peer supervisor: ${roles[*]}"
+[[ "${roles[*]}" == "peer supervisor" ]] || fail "active runtime roles are not exactly peer supervisor: ${roles[*]}"
 
-for role in supervisor lead peer; do
+for role in supervisor peer; do
   runtime="$fake_home/.codex-runtime/$role"
   [[ -f "$runtime/config.toml" ]] || fail "$role config was not generated"
   [[ -f "$runtime/model-catalog.no-native-agents.json" ]] || fail "$role catalog was not generated"
@@ -212,8 +228,10 @@ done
 paseo_config="$fake_home/.paseo/config.json"
 provider_inventory=$(jq -c '[.agents.providers | keys[] | select(startswith("codex-"))] | sort' "$paseo_config")
 mcp_inventory=$(jq -c '[.agents.providers | to_entries[] | select(.value.paseoTools.enabled == true) | .key] | sort' "$paseo_config")
-[[ "$provider_inventory" == '["codex-lead","codex-peer","codex-supervisor"]' ]] || fail "unexpected Codex provider inventory: $provider_inventory"
-[[ "$mcp_inventory" == '["codex-lead","codex-supervisor"]' ]] || fail "unexpected MCP recipients: $mcp_inventory"
+claude_inventory=$(jq -c '[.agents.providers | keys[] | select(startswith("claude-"))] | sort' "$paseo_config")
+[[ "$provider_inventory" == '["codex-peer","codex-supervisor"]' ]] || fail "unexpected Codex provider inventory: $provider_inventory"
+[[ "$claude_inventory" == '["claude-lead","claude-peer","claude-supervisor"]' ]] || fail "unexpected Claude provider inventory: $claude_inventory"
+[[ "$mcp_inventory" == '["claude-lead","claude-supervisor","codex-supervisor"]' ]] || fail "unexpected MCP recipients: $mcp_inventory"
 
 PASEO_COMMAND="$fake_bin/paseo-live" "$source_root/install" --verify
 printf 'PUBLIC_VERIFY_FIXTURE_OK live_inventory_is_fake\n'
@@ -223,7 +241,8 @@ for legacy_role in review harness; do
   rejects "$fake_home/.local/bin/codex-room-sync" "$legacy_role"
 done
 
-for role in supervisor lead peer; do
+rejects "$fake_home/.local/bin/codex-room" lead
+for role in supervisor peer; do
   if ! "$fake_home/.local/bin/codex-room" "$role"; then
     fail "installed launcher failed for retained role: $role"
   fi
@@ -231,17 +250,34 @@ done
 mapfile -t launched_homes <"$CODEX_LAUNCH_LOG"
 expected_launched_homes=(
   "$fake_home/.codex-runtime/supervisor"
-  "$fake_home/.codex-runtime/lead"
   "$fake_home/.codex-runtime/peer"
 )
 [[ "${launched_homes[*]}" == "${expected_launched_homes[*]}" ]] || fail "installed launcher did not address each expected retained CODEX_HOME exactly once: ${launched_homes[*]}"
+
+for legacy_role in review harness; do
+  rejects "$fake_home/.local/bin/claude-room" "$legacy_role"
+done
+for role in supervisor lead peer; do
+  "$fake_home/.local/bin/claude-room" "$role" || fail "installed Claude launcher failed for role: $role"
+done
+mapfile -t claude_homes <"$CLAUDE_LAUNCH_LOG"
+expected_claude_homes=(
+  "$fake_home/.claude-runtime/supervisor"
+  "$fake_home/.claude-runtime/lead"
+  "$fake_home/.claude-runtime/peer"
+)
+[[ "${claude_homes[*]}" == "${expected_claude_homes[*]}" ]] || fail "Claude launcher did not address each CLAUDE_CONFIG_DIR exactly once: ${claude_homes[*]}"
+for seat in supervisor:claude-opus-5-5 lead:claude-opus-5-5 peer:claude-sonnet-5-5; do
+  jq -e --arg model "${seat#*:}" '.model == $model and (.permissions.deny | index("Agent") != null)' \
+    "$fake_home/.claude-runtime/${seat%%:*}/settings.json" >/dev/null || fail "Claude ${seat%%:*} runtime has the wrong model or allows native agents"
+done
 
 expected_paseo_commit=$(awk -F'"' '/^verified_commit = / {print $2; exit}' "$source_root/paseo/source.toml")
 [[ "$expected_paseo_commit" =~ ^[0-9a-f]{40}$ ]] || fail "paseo/source.toml verified_commit is missing or malformed"
 actual_paseo_commit=$(git -C "$paseo_checkout" rev-parse HEAD)
 [[ "$actual_paseo_commit" == "$expected_paseo_commit" ]] || fail "Paseo checkout commit mismatch: expected $expected_paseo_commit, found $actual_paseo_commit"
 
-printf 'ROLE_INVENTORY %s\n' "$provider_inventory"
+printf 'ROLE_INVENTORY %s %s\n' "$provider_inventory" "$claude_inventory"
 printf 'MCP_RECIPIENTS %s\n' "$mcp_inventory"
 printf 'RUNTIME_TREE\n'
 find "$fake_home/.codex-runtime" -mindepth 1 -maxdepth 2 -printf '%P [%y]\n' | LC_ALL=C sort

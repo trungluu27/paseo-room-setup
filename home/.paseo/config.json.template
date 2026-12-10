@@ -54,7 +54,7 @@
           "@@HOME@@/.local/bin/codex-room",
           "supervisor"
         ],
-        "params": {
+        "options": {
           "sandbox_mode": "danger-full-access",
           "approval_policy": "never"
         },
@@ -84,7 +84,7 @@
           "@@HOME@@/.local/bin/codex-room",
           "peer"
         ],
-        "params": {
+        "options": {
           "sandbox_mode": "danger-full-access",
           "approval_policy": "never"
         },
@@ -184,22 +184,103 @@
           "enabled": false
         }
       },
-      "codex-lead": {
-        "extends": "codex",
-        "label": "Codex Lead",
-        "description": "Project technical authority using isolated Codex Room runtime",
+      "claude-supervisor": {
+        "extends": "claude",
+        "label": "Claude Supervisor",
+        "description": "Portfolio governance seat using isolated Claude Room runtime",
         "command": [
-          "@@HOME@@/.local/bin/codex-room",
-          "lead"
+          "@@HOME@@/.local/bin/claude-room",
+          "supervisor",
+          "--chrome"
         ],
-        "params": {
-          "sandbox_mode": "danger-full-access",
-          "approval_policy": "never"
+        "env": {
+          "CLAUDE_CONFIG_DIR": "@@HOME@@/.claude-runtime/supervisor"
         },
         "models": [
           {
-            "id": "gpt-6-astra",
-            "label": "Astra Medium",
+            "id": "claude-opus-5-5",
+            "label": "Opus 5.5 Medium",
+            "isDefault": true,
+            "thinkingOptions": [
+              {
+                "id": "medium",
+                "label": "Medium",
+                "isDefault": true
+              }
+            ]
+          }
+        ],
+        "disallowedTools": [
+          "Agent",
+          "Task",
+          "Workflow",
+          "TeamCreate",
+          "TeamDelete",
+          "SendMessage",
+          "RemoteTrigger",
+          "CronCreate",
+          "ScheduleWakeup"
+        ],
+        "paseoTools": {
+          "enabled": true
+        }
+      },
+      "claude-lead": {
+        "extends": "claude",
+        "label": "Claude Lead",
+        "description": "Project technical authority using isolated Claude Room runtime",
+        "command": [
+          "@@HOME@@/.local/bin/claude-room",
+          "lead",
+          "--chrome"
+        ],
+        "env": {
+          "CLAUDE_CONFIG_DIR": "@@HOME@@/.claude-runtime/lead"
+        },
+        "models": [
+          {
+            "id": "claude-opus-5-5",
+            "label": "Opus 5.5 High",
+            "isDefault": true,
+            "thinkingOptions": [
+              {
+                "id": "high",
+                "label": "High",
+                "isDefault": true
+              }
+            ]
+          }
+        ],
+        "disallowedTools": [
+          "Agent",
+          "Task",
+          "Workflow",
+          "TeamCreate",
+          "TeamDelete",
+          "SendMessage",
+          "RemoteTrigger",
+          "CronCreate",
+          "ScheduleWakeup"
+        ],
+        "paseoTools": {
+          "enabled": true
+        }
+      },
+      "claude-peer": {
+        "extends": "claude",
+        "label": "Claude Peer",
+        "description": "Bounded engineering seat on Claude Code without Paseo orchestration tools",
+        "command": [
+          "@@HOME@@/.local/bin/claude-room",
+          "peer"
+        ],
+        "env": {
+          "CLAUDE_CONFIG_DIR": "@@HOME@@/.claude-runtime/peer"
+        },
+        "models": [
+          {
+            "id": "claude-sonnet-5-5",
+            "label": "Sonnet 5.5 Medium",
             "isDefault": true,
             "thinkingOptions": [
               {
@@ -210,19 +291,30 @@
             ]
           },
           {
-            "id": "gpt-5.6-sol",
-            "label": "Sol Medium",
+            "id": "claude-opus-5-5",
+            "label": "Opus 5.5 High",
             "thinkingOptions": [
               {
-                "id": "medium",
-                "label": "Medium",
+                "id": "high",
+                "label": "High",
                 "isDefault": true
               }
             ]
           }
         ],
+        "disallowedTools": [
+          "Agent",
+          "Task",
+          "Workflow",
+          "TeamCreate",
+          "TeamDelete",
+          "SendMessage",
+          "RemoteTrigger",
+          "CronCreate",
+          "ScheduleWakeup"
+        ],
         "paseoTools": {
-          "enabled": true
+          "enabled": false
         }
       },
       "claude": {
@@ -236,6 +328,21 @@
         }
       },
       "omp": {
+        "paseoTools": {
+          "enabled": false
+        }
+      },
+      "muse": {
+        "paseoTools": {
+          "enabled": false
+        }
+      },
+      "antigravity": {
+        "paseoTools": {
+          "enabled": false
+        }
+      },
+      "hoplite": {
         "paseoTools": {
           "enabled": false
         }

@@ -2,14 +2,21 @@
 
 The word “profile” appears at three different levels:
 
-1. **Paseo custom provider:** `codex-supervisor`, `codex-lead`, or `codex-peer` extends the built-in Codex adapter.
-2. **Codex Room overlay:** a focused TOML fragment merged into a generated `CODEX_HOME`.
+1. **Paseo custom provider:** `codex-supervisor` or `codex-peer` extends the built-in Codex adapter; `claude-supervisor`, `claude-lead`, and `claude-peer` extend the built-in Claude adapter.
+2. **Room overlay:** a focused TOML fragment merged into a generated `CODEX_HOME`, or for a Claude seat a JSON settings overlay (`<role>.claude.json`) plus instructions merged into a generated `CLAUDE_CONFIG_DIR`. The Lead's instructions are `lead.claude.md`; the Claude Supervisor and Peer reuse the `developer_instructions` of their Codex overlay.
 3. **Native Codex profile:** selected through `codex --profile`; this room does not use that mechanism.
 
 Changing a Paseo provider model affects the model picker and Paseo default. Changing an overlay affects the Codex process default after the next sync. Keep both aligned deliberately.
 
-The selected defaults as of 2026-10-01 are Lead `gpt-6-astra` / `medium`,
-Supervisor and Peer `gpt-6.1-sol` / `medium`. This is an explicit operator
+The selected defaults as of 2026-10-15 are Lead `claude-opus-5-5` / `high`
+(Claude Code), Supervisor and Peer `gpt-6.1-sol` / `medium` on Codex. The
+Claude fallback seats, added on 2026-10-20, default to Supervisor
+`claude-opus-5-5` / `medium` and Peer `claude-sonnet-5-5` / `medium`; the
+`claude-peer` catalog also offers `claude-opus-5-5` / `high` for harder work. The Lead moved off
+`gpt-6-astra` after a live probe returned `Model 'gpt-6-astra' is not
+authorized` for the operator account. For the Lead, `effort` in
+`<role>.claude.json` is compared with the `claude-<role>` default thinking option;
+the generated `settings.json` carries the model. This is an explicit operator
 choice, not an inferred model upgrade. Keep provider defaults, role overlays,
 generated runtime defaults, and the README aligned. Existing sessions retain
 their selected models; changing defaults does not migrate running sessions.

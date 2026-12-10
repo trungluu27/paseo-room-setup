@@ -1,16 +1,22 @@
 # Codex Room Setup
 
-Reproducible configuration for a three-role Codex room running through an official Paseo stable release:
+Reproducible configuration for a three-role room running through an official Paseo stable release. Lead runs on Claude Code. Supervisor and Peer each have a Codex seat and a Claude Code seat with the same role contract, so work can continue on Claude when Codex hits a usage limit (see [Provider fallback](#provider-fallback)):
 
 ```text
-Paseo provider
-  -> codex-room <supervisor|lead|peer>
+Paseo provider codex-supervisor / codex-peer
+  -> codex-room <supervisor|peer>
   -> codex-room-sync
   -> isolated ~/.codex-runtime/<role>
   -> Codex app-server
+
+Paseo provider claude-supervisor / claude-lead / claude-peer
+  -> claude-room <supervisor|lead|peer>
+  -> claude-room-sync
+  -> isolated ~/.claude-runtime/<role>   (CLAUDE_CONFIG_DIR)
+  -> Claude Code (Agent SDK)
 ```
 
-This repository deliberately does **not** own `~/.codex`. Each operator installs and authenticates Codex independently. The sync script reads the operator's existing `~/.codex/config.toml` as its base and shares their auth, skills, plugins, and global `AGENTS.md` by symlink. Hooks are shared only when `hooks.json` exists.
+This repository deliberately does **not** own `~/.codex` or `~/.claude`. Each operator installs and authenticates Codex and Claude Code independently. `codex-room-sync` reads the operator's existing `~/.codex/config.toml` as its base and shares their auth, skills, plugins, and global `AGENTS.md` by symlink. Hooks are shared only when `hooks.json` exists. `claude-room-sync` merges the operator's `~/.claude/settings.json` with the role's `<role>.claude.json` overlay, writes the role instructions as the runtime `CLAUDE.md` (the Lead from `lead.claude.md`; Supervisor and Peer from the `developer_instructions` of their Codex overlay, so both seats share one contract) (importing an operator `~/.claude/CLAUDE.md` when present), and shares `.credentials.json`, `skills`, `plugins`, and `commands` by symlink when they exist. The daily `claude` CLI keeps using `~/.claude` unchanged.
 
 ## What gets installed
 
@@ -19,7 +25,7 @@ The `home/` directory mirrors `$HOME`:
 | Repository source | Local destination |
 | --- | --- |
 | `home/.config/codex-room/` | `~/.config/codex-room/` |
-| `home/.local/bin/codex-room*` | `~/.local/bin/` |
+| `home/.local/bin/codex-room*`, `claude-room*`, `paseo-local-update` | `~/.local/bin/` |
 | `home/.paseo/config.json.template` | `~/.paseo/config.json` |
 
 The public installer creates this checkout-aware symlink:
@@ -35,8 +41,17 @@ The public installer creates this checkout-aware symlink:
 
 Prerequisites:
 
-- macOS or another Unix-like environment with Bash, Python 3.11 or newer,
-  Git, Node 22, npm, and jq.
+- macOS or Linux (verified on Ubuntu 26.04) with Bash, Python 3.11 or newer,
+  Git, Node 22, npm 10 or newer, and jq. zsh is not required. Ubuntu's `npm`
+  package is 9.2.0, which rejects Paseo's lockfile; replace it in your user
+  prefix with `npm i -g npm@10`.
+- One Codex CLI (0.150.1 or newer) on `PATH`. Paseo Desktop starts its daemon
+  with the desktop session's `PATH` (from `~/.profile`), which can resolve an
+  older copy than your terminal does, such as a standalone install in
+  `~/.local/bin`. That copy cannot resume newer Codex threads ("paginated_threads
+  is not supported yet"); `codex-room` refuses it and `scripts/doctor` warns.
+- Claude Code CLI installed and logged in (`claude` on `PATH`) for the Lead and
+  the Claude Supervisor/Peer seats.
 - Codex CLI installed and authenticated, with an existing `~/.codex/config.toml`,
   `auth.json`, `AGENTS.md`, `skills/`, and `plugins/` available for runtime
   sharing. `hooks.json` is optional: an existing file is shared, while an
@@ -53,10 +68,12 @@ cd codex-room-setup
 ```
 
 The root command preflights the pinned Paseo checkout, installs dependencies,
-builds the Paseo server/CLI bundles, renders managed HOME files, stages all
-three role runtimes, and publishes the complete transition with rollback on a
+builds the Paseo server/CLI bundles, renders managed HOME files (including
+the Claude overlays and `claude-room` launcher), stages the Supervisor and
+Peer Codex runtimes, and publishes the complete transition with rollback on a
 dependency, build, generation, or final verification failure. It does not
-install or authenticate Codex, touch `~/.codex`, start a daemon, or build
+install or authenticate Codex or Claude Code, touch `~/.codex` or `~/.claude`,
+start a daemon, or build
 Paseo Desktop. Start and reach the local provider daemon explicitly before
 live verification:
 
@@ -96,7 +113,7 @@ repeatability, preservation, and real Paseo daemon startup with a provider RPC.
 Authenticated Codex sessions, Paseo Desktop/GUI behavior, and macOS
 signing/TCC/application restart remain operator checks.
 
-The Paseo source manifest pins official stable release **v0.8.0** and its immutable commit.
+The Paseo source manifest pins official stable release **v0.11.4** and its immutable commit.
 It never installs a daily main build or beta. See [release selection and fork migration](docs/paseo-release.md). The public installer
 preflights Paseo in a disposable location before changing live state. Paseo uses
 `npm ci` and refuses custom Git hooks because its audited `prepare` lifecycle
@@ -131,25 +148,73 @@ paseo-local-update
 ```
 
 That command validates provenance and hook/lock safety, advances only to the
-audited commit, runs `npm ci`, builds and ad-hoc signs the local Desktop app,
-backs up the prior `/Applications/Paseo.app`, installs the new build, and
-restarts Paseo.
+audited commit, runs `npm ci`, builds the local Desktop app, backs up the
+prior install, installs the new build, and restarts Paseo.
+
+- **macOS:** ad-hoc signs the build and replaces `/Applications/Paseo.app`.
+- **Linux (Ubuntu):** builds the unpacked directory target (no AppImage, so no
+  FUSE 2 dependency), installs it under `~/.local/opt/paseo-desktop` without
+  sudo, keeps the previous build as `paseo-desktop.previous-<timestamp>`, and
+  registers `~/.local/share/applications/paseo-desktop.desktop` plus the
+  `paseo://` link handler. Ubuntu 23.10 and newer restrict the unprivileged user
+  namespaces Chromium's sandbox uses. Paseo's own launcher (`Paseo` wrapping
+  `Paseo.bin`) then falls back to `--no-sandbox`, so the default needs no sudo.
+  `paseo-local-update --sandbox` instead makes `chrome-sandbox` a root-owned
+  SUID helper (sudo, on every update) so Desktop keeps the Chromium sandbox.
 
 ## Roles
 
-| Role | Default model | Reasoning | Paseo MCP injection |
-| --- | --- | --- | --- |
-| Supervisor | `gpt-6.1-sol` | medium | yes |
-| Lead | `gpt-6-astra` | medium | yes |
-| Peer | `gpt-6.1-sol` | medium | no |
+| Role | Provider | Default model | Reasoning | Paseo MCP injection |
+| --- | --- | --- | --- | --- |
+| Supervisor | `codex-supervisor` | `gpt-6.1-sol` | medium | yes |
+| Supervisor | `claude-supervisor` | `claude-opus-5-5` | medium | yes |
+| Lead | `claude-lead` | `claude-opus-5-5` | high | yes |
+| Peer | `codex-peer` | `gpt-6.1-sol` | medium | no |
+| Peer | `claude-peer` | `claude-sonnet-5-5` (Opus 5.5 high selectable) | medium | no |
+
 Human retains product, cost, external-effect, and irreversible-risk decisions.
 Supervisor routes Human intent and bounded recovery. Lead owns technical
 framing, dependency order, verification, and explicit candidate acceptance.
 Peer owns one bounded outcome and returns an immutable candidate or a concrete
 block signal. Lead may request a fresh read-only Peer review when independent
-judgment can change a technical decision. All role overlays currently request
-`danger-full-access` with `approval_policy = "never"`. Read
+judgment can change a technical decision. The Codex overlays request
+`danger-full-access` with `approval_policy = "never"`; the Claude overlays
+set `permissions.defaultMode = "bypassPermissions"` for direct launches (Paseo
+chooses the session mode in its UI). Every Claude runtime and `claude-*`
+provider denies native Claude Code subagents, agent teams, workflows, and
+scheduled/remote triggers so that Paseo remains the only coordination path. Read
 [docs/architecture.md](docs/architecture.md) before changing these boundaries.
+
+## Provider fallback
+
+When a Codex seat stops for a provider reason (usage limit, quota, rate limit,
+or expired login), its conversation cannot move to Claude: the two providers
+do not share thread formats. What survives is what was written down, so the
+shared contract makes the hand-over explicit:
+
+- A writable Peer keeps a short recovery checkpoint at
+  `$(git rev-parse --git-path codex-room/progress.md)`. It lives in the Git
+  directory of its worktree, so it is never committed.
+- Lead (always on Claude) confirms the stopped Peer is no longer running and
+  creates one replacement on the other Peer provider in the same worktree, with
+  the original brief, the checkpoint, and the stopped agent's ID. The
+  replacement inspects `git status`, the diff, and the checkpoint, repeats any
+  unverified step, and inherits the write scope. Lead tells Human which
+  provider now carries the work, because cost moves with it.
+- When Codex is available again, the Claude replacement finishes its current
+  assignment and new briefs go back to `codex-peer`. An unfinished assignment
+  moves back only at a natural stop (committed partial work, current
+  checkpoint, nothing running), because each switch loses unwritten reasoning.
+- A technical failure is routed as `BLOCKED` or `REOPEN_REQUEST`, never as a
+  provider switch.
+- For the Supervisor, Human opens a `claude-supervisor` chat. It creates its
+  own heartbeat; Human removes the stopped Supervisor's heartbeat or archives
+  that agent, since Paseo heartbeats belong to the agent that created them.
+
+Work already on disk is kept; the replacement loses only the unwritten
+reasoning of the step in progress. The switch is deliberate rather than
+automatic, so a provider error is never misread silently and Human always
+knows which account is paying.
 
 ## Common operations
 
@@ -167,6 +232,26 @@ judgment can change a technical decision. All role overlays currently request
 ./scripts/export-runtime-snapshots
 
 ```
+
+### Claude seat login
+
+An interactive Claude login is per config dir: when a seat refreshes it, the
+seat keeps a private copy that later expires on its own ("this login reached
+its time limit"). Give all Claude seats one long-lived token instead:
+
+```bash
+claude setup-token                      # copy the printed sk-ant-oat01-... token
+mkdir -p ~/.config/claude-room && chmod 700 ~/.config/claude-room
+install -m 600 /dev/null ~/.config/claude-room/oauth-token
+$EDITOR ~/.config/claude-room/oauth-token   # paste the token, save
+rm -f ~/.claude-runtime/*/.credentials.json # drop stale per-seat logins
+```
+
+`claude-room` exports it as `CLAUDE_CODE_OAUTH_TOKEN` (an existing value in the
+environment wins), refuses a token file that is a symlink, empty, or readable
+by others, and never prints it. Override the path with
+`CLAUDE_ROOM_OAUTH_TOKEN_FILE`. Without the file, seats fall back to the
+symlinked `~/.claude/.credentials.json`.
 
 The lower-level scripts are maintenance interfaces used by the public
 lifecycle and are not alternate fresh-install commands. See

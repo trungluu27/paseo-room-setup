@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 import re
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,8 @@ PASEO_TEMPLATE = HOME_MIRROR / ".paseo" / "config.json.template"
 SYNC = HOME_MIRROR / ".local" / "bin" / "codex-room-sync"
 LAUNCHER = HOME_MIRROR / ".local" / "bin" / "codex-room"
 SYNC_ALL = ROOT / "scripts" / "sync-all"
+CLAUDE_SYNC = HOME_MIRROR / ".local" / "bin" / "claude-room-sync"
+CLAUDE_LAUNCHER = HOME_MIRROR / ".local" / "bin" / "claude-room"
 
 
 class SetupShapeTests(unittest.TestCase):
@@ -40,7 +43,7 @@ class SetupShapeTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(work), "add", "."], check=True)
         subprocess.run(["git", "-C", str(work), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "two"], check=True)
         second = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-        subprocess.run(["git", "-C", str(work), "tag", "v0.8.0"], check=True)
+        subprocess.run(["git", "-C", str(work), "tag", "v0.11.4"], check=True)
         subprocess.run(["git", "clone", "-q", "--bare", str(work), str(remote)], check=True)
         return remote, first, second
 
@@ -49,6 +52,7 @@ class SetupShapeTests(unittest.TestCase):
         npm = root / "npm"
         npm.write_text(
             "#!/bin/sh\n"
+            "if [ \"${1:-}\" = --version ]; then echo \"${NPM_FAKE_VERSION:-10.9.2}\"; exit 0; fi\n"
             "printf '%s\\n' \"$*\" >> \"${NPM_LOG:?}\"\n"
             + ("printf changed >> package-lock.json\n" if change_lock else "")
             + "if [ \"${1:-}\" = run ] && [ \"${2:-}\" = build:server:clean ]; then\n"
@@ -67,9 +71,11 @@ class SetupShapeTests(unittest.TestCase):
         env = os.environ.copy()
         env.update({
             "HOME": str(home), "PASEO_REPO_DIR": str(target),
-            "PASEO_SOURCE_URL": str(remote), "PASEO_RELEASE_TAG": "v0.8.0",
+            "PASEO_SOURCE_URL": str(remote), "PASEO_RELEASE_TAG": "v0.11.4",
             "PASEO_BRANCH": "main", "PASEO_VERIFIED_COMMIT": commit,
             "PASEO_NPM_BIN": str(npm), "NPM_LOG": str(home.parent / "npm.log"),
+            # Keep the desktop updater independent of the host AppArmor policy.
+            "PASEO_APPARMOR_RESTRICT_FILE": str(home.parent / "apparmor-restrict-absent"),
         })
         return env
 
@@ -78,6 +84,37 @@ class SetupShapeTests(unittest.TestCase):
         path.write_text(text)
         path.chmod(0o755)
         return path
+
+    def test_codex_launcher_refuses_a_stale_codex_on_path(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            codex = bin_dir / "codex"
+            env = {
+                **os.environ,
+                "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+                "CODEX_ROOM_RUNTIME_ROOT": str(root / "runtime"),
+                "CODEX_ROOM_SYNC_BIN": "/bin/true",
+            }
+            launcher = HOME_MIRROR / ".local/bin/codex-room"
+            for version, expected in (("0.144.5", 2), ("0.150.1", 0), ("0.156.1", 0)):
+                codex.write_text(
+                    "#!/bin/sh\n"
+                    f'if [ "$1" = --version ]; then echo "codex-cli {version}"; exit 0; fi\n'
+                    'echo "launched $CODEX_HOME"\n'
+                )
+                codex.chmod(0o755)
+                with self.subTest(version=version):
+                    result = subprocess.run([str(launcher), "supervisor"], env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    if expected:
+                        self.assertIn(f"{codex} is Codex {version}; Codex Room needs >= 0.150.1",
+                                      result.stderr)
+                        self.assertNotIn("launched", result.stdout)
+                    else:
+                        self.assertIn("launched " + str(root / "runtime/supervisor"), result.stdout)
 
     def test_repository_does_not_own_codex_home(self) -> None:
         self.assertFalse((HOME_MIRROR / ".codex").exists())
@@ -88,12 +125,34 @@ class SetupShapeTests(unittest.TestCase):
         room_roles = sorted(name for name in providers if name.startswith("codex-"))
         self.assertEqual(
             room_roles,
-            ["codex-lead", "codex-peer", "codex-supervisor"],
+            ["codex-peer", "codex-supervisor"],
         )
+        self.assertEqual(
+            sorted(name for name in providers if name.startswith("claude-")),
+            ["claude-lead", "claude-peer", "claude-supervisor"],
+        )
+        for role in ("supervisor", "lead", "peer"):
+            seat = providers[f"claude-{role}"]
+            self.assertEqual(seat["extends"], "claude")
+            # Claude in Chrome (operator's signed-in Chrome) for Supervisor/Lead only.
+            chrome = [] if role == "peer" else ["--chrome"]
+            self.assertEqual(seat["command"], ["/tmp/operator/.local/bin/claude-room", role, *chrome])
+            # Paseo reads the transcript itself to restore history after a
+            # daemon restart; it must look in the dir claude-room launches with.
+            self.assertEqual(seat["env"], {"CLAUDE_CONFIG_DIR": f"/tmp/operator/.claude-runtime/{role}"})
+            for tool in ("Agent", "Task", "Workflow", "TeamCreate", "RemoteTrigger"):
+                self.assertIn(tool, seat["disallowedTools"])
         self.assertNotIn("injectIntoProviders", config["daemon"]["mcp"])
+        # Builtin plugin providers (Paseo v0.11+) default to Paseo tools enabled.
+        for plugin_provider in ("muse", "antigravity", "hoplite"):
+            self.assertIs(providers[plugin_provider]["paseoTools"]["enabled"], False)
         for name, provider in config["agents"]["providers"].items():
-            self.assertEqual(provider["paseoTools"]["enabled"], name in ("codex-supervisor", "codex-lead"))
+            self.assertEqual(
+                provider["paseoTools"]["enabled"],
+                name in ("codex-supervisor", "claude-supervisor", "claude-lead"),
+            )
         self.assertIn("without Paseo orchestration tools", providers["codex-peer"]["description"])
+        self.assertIn("without Paseo orchestration tools", providers["claude-peer"]["description"])
         self.assertIn(
             "Do not spawn, manage, or coordinate other agents",
             (ROOM / "overlays/peer.config.toml").read_text(),
@@ -103,9 +162,23 @@ class SetupShapeTests(unittest.TestCase):
         config = json.loads(PASEO_TEMPLATE.read_text().replace("@@HOME@@", "/tmp/operator"))
         expected = {
             "supervisor": ("gpt-6.1-sol", "medium"),
-            "lead": ("gpt-6-astra", "medium"),
             "peer": ("gpt-6.1-sol", "medium"),
         }
+        lead_overlay = json.loads((ROOM / "overlays/lead.claude.json").read_text())
+        self.assertEqual((lead_overlay["model"], lead_overlay["effort"]), ("claude-opus-5-5", "high"))
+        lead_default = next(item for item in config["agents"]["providers"]["claude-lead"]["models"] if item.get("isDefault"))
+        self.assertEqual(lead_default["id"], "claude-opus-5-5")
+        self.assertEqual(next(item for item in lead_default["thinkingOptions"] if item.get("isDefault"))["id"], "high")
+        claude_expected = {
+            "supervisor": ("claude-opus-5-5", "medium"),
+            "peer": ("claude-sonnet-5-5", "medium"),
+        }
+        for role, (model, effort) in claude_expected.items():
+            overlay = json.loads((ROOM / "overlays" / f"{role}.claude.json").read_text())
+            self.assertEqual((overlay["model"], overlay["effort"]), (model, effort))
+            default = next(item for item in config["agents"]["providers"][f"claude-{role}"]["models"] if item.get("isDefault"))
+            self.assertEqual(default["id"], model)
+            self.assertEqual(next(item for item in default["thinkingOptions"] if item.get("isDefault"))["id"], effort)
         for role, (model, effort) in expected.items():
             overlay_text = (ROOM / "overlays" / f"{role}.config.toml").read_text()
             overlay = dict(
@@ -152,6 +225,7 @@ class SetupShapeTests(unittest.TestCase):
             self.assertTrue(paseo_config.is_file())
             self.assertNotIn("@@HOME@@", paseo_config.read_text())
             self.assertIn(str(fake_home / ".local" / "bin" / "codex-room"), paseo_config.read_text())
+            self.assertIn(str(fake_home / ".local" / "bin" / "claude-room"), paseo_config.read_text())
             protocol = fake_home / ".config" / "codex-room" / "workflow" / "WORKSPACE_PROTOCOL.md"
             self.assertTrue(protocol.is_file())
             self.assertIn("only with verified, accepted inputs and separate write scopes", protocol.read_text())
@@ -173,8 +247,13 @@ class SetupShapeTests(unittest.TestCase):
             self.assertNotIn("SUPERVISOR_NOTEBOOK", second_install.stdout)
             self.assertEqual(
                 sorted(path.name for path in (fake_home / ".config/codex-room/overlays").glob("*.config.toml")),
-                ["lead.config.toml", "peer.config.toml", "supervisor.config.toml"],
+                ["peer.config.toml", "supervisor.config.toml"],
             )
+            self.assertEqual(
+                sorted(path.name for path in (fake_home / ".config/codex-room/overlays").glob("*.claude.json")),
+                ["lead.claude.json", "peer.claude.json", "supervisor.claude.json"],
+            )
+            self.assertTrue((fake_home / ".config/codex-room/overlays/lead.claude.md").is_file())
             self.assertFalse((fake_home / ".codex").exists())
             self.assertFalse((fake_home / ".codex-runtime").exists())
             paseo_link = fake_home / ".local" / "bin" / "paseo"
@@ -188,7 +267,9 @@ class SetupShapeTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertFalse((fake_home / ".config/codex-room/overlays/lead.config.toml").exists())
+            for role in ("supervisor", "lead", "peer"):
+                self.assertFalse((fake_home / f".config/codex-room/overlays/{role}.claude.json").exists())
+            self.assertFalse((fake_home / ".local/bin/claude-room").exists())
 
     def test_upgrade_retires_legacy_entrypoints_without_touching_runtime_or_codex_data(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -493,7 +574,7 @@ class SetupShapeTests(unittest.TestCase):
 
         self.assertIn('url = "https://github.com/getpaseo/paseo.git"', paseo_source)
         self.assertIn(
-            'verified_commit = "b8e24677e12b226c7c38c1c3a40649daa9f1152f"',
+            'verified_commit = "dc5b02f7d7c120baea380d76def8b968020d8823"',
             paseo_source,
         )
         for forbidden in ("git pull", "git rebase", "git reset", "npm install"):
@@ -538,9 +619,9 @@ class SetupShapeTests(unittest.TestCase):
             link = home / ".local/bin/paseo"
             link.symlink_to(paseo / "packages/cli/bin/paseo")
             canonical_plugins = home / ".codex/plugins"; canonical_plugins.mkdir(parents=True)
-            for role in ("supervisor", "lead", "peer"):
+            for role in ("supervisor", "peer"):
                 role_home = runtime / role; role_home.mkdir(parents=True)
-                model = "gpt-6-astra" if role == "lead" else "gpt-6.1-sol"
+                model = "gpt-6.1-sol"
                 (role_home / "config.toml").write_text(
                     f'model = "{model}"\nmodel_reasoning_effort = "medium"\n'
                     "[features]\nmulti_agent = false\nmulti_agent_v2 = false\n\n[agents]\nenabled = false\n"
@@ -560,7 +641,7 @@ class SetupShapeTests(unittest.TestCase):
                 bin_dir / "git",
                 "#!/bin/sh\n"
                 "if [ \"$1\" = -C ] && [ \"$3\" = rev-parse ]; then\n"
-                " case \"$2\" in \"$PASEO_REPO_DIR\") echo b8e24677e12b226c7c38c1c3a40649daa9f1152f ;; *) exec /usr/bin/git \"$@\" ;; esac\n"
+                " case \"$2\" in \"$PASEO_REPO_DIR\") echo dc5b02f7d7c120baea380d76def8b968020d8823 ;; *) exec /usr/bin/git \"$@\" ;; esac\n"
                 "else exec /usr/bin/git \"$@\"; fi\n"
             )
             env = os.environ.copy(); env.update({
@@ -585,10 +666,10 @@ class SetupShapeTests(unittest.TestCase):
             self.assertIn("FAIL  Paseo CLI --help runs", broken_cli.stdout)
             (paseo / "packages/cli/dist/index.js").write_text("if (process.argv.includes('--help')) console.log('paseo help');\n")
 
-            lead_config = runtime / "lead/config.toml"
+            lead_config = runtime / "peer/config.toml"
             valid_config = lead_config.read_text()
             lead_config.write_text(
-                'model = "gpt-6-astra"\nmodel_reasoning_effort = "medium"\n'
+                'model = "gpt-6.1-sol"\nmodel_reasoning_effort = "medium"\n'
                 "enabled = false\nmulti_agent = false\nmulti_agent_v2 = false\n"
                 "[agents]\nenabled = true\n"
                 "[features]\nmulti_agent = true\nmulti_agent_v2 = true\n"
@@ -597,11 +678,11 @@ class SetupShapeTests(unittest.TestCase):
                 [str(ROOT / "scripts/verify")], env=env, capture_output=True, text=True
             )
             self.assertNotEqual(wrong_table.returncode, 0)
-            self.assertIn("FAIL  lead native-agent policy disabled", wrong_table.stdout)
+            self.assertIn("FAIL  peer native-agent policy disabled", wrong_table.stdout)
             lead_config.write_text(valid_config)
 
             table_config = (
-                'model = "gpt-6-astra"\nmodel_reasoning_effort = "medium"\n'
+                'model = "gpt-6.1-sol"\nmodel_reasoning_effort = "medium"\n'
                 "[agents]\nenabled = false\n[features]\nmulti_agent = false\n"
                 "[features.multi_agent_v2]\nenabled = false\nmax_concurrent_threads_per_session = 12\n"
             )
@@ -619,14 +700,14 @@ class SetupShapeTests(unittest.TestCase):
             self.assertIn("Cannot overwrite a value", malformed.stderr)
             lead_config.write_text(valid_config)
 
-            lead_catalog = runtime / "lead/model-catalog.no-native-agents.json"
+            lead_catalog = runtime / "peer/model-catalog.no-native-agents.json"
             valid_catalog = lead_catalog.read_text()
             lead_catalog.write_text('{"models":[]}\n')
             empty_catalog = subprocess.run(
                 [str(ROOT / "scripts/verify")], env=env, capture_output=True, text=True
             )
             self.assertNotEqual(empty_catalog.returncode, 0)
-            self.assertIn("FAIL  lead model agent metadata disabled", empty_catalog.stdout)
+            self.assertIn("FAIL  peer model agent metadata disabled", empty_catalog.stdout)
             lead_catalog.write_text(valid_catalog)
 
             obsolete_links = [
@@ -675,6 +756,7 @@ class SetupShapeTests(unittest.TestCase):
                 {
                     "HOME": str(root / "home"),
                     "CODEX_ROOM_SYNC_BIN": str(fake_sync),
+                    "CLAUDE_ROOM_SYNC_BIN": str(fake_sync),
                     "SYNC_LOG": str(sync_log),
                 }
             )
@@ -687,9 +769,11 @@ class SetupShapeTests(unittest.TestCase):
                 text=True,
             )
 
+            # Supervisor and Peer regenerate both their Codex and Claude seats;
+            # the Lead is Claude-only.
             self.assertEqual(
                 sync_log.read_text().splitlines(),
-                ["supervisor", "lead", "peer"],
+                ["supervisor", "supervisor", "lead", "peer", "peer"],
             )
 
             for legacy_role in ("review", "harness"):
@@ -729,7 +813,8 @@ class SetupShapeTests(unittest.TestCase):
         ):
             self.assertIn(capability, protocol)
 
-        lead = (ROOM / "overlays" / "lead.config.toml").read_text()
+        lead = (ROOM / "overlays" / "lead.claude.md").read_text()
+        self.assertIn("Native Claude Code subagents", lead)
         peer = (ROOM / "overlays" / "peer.config.toml").read_text()
         supervisor = (ROOM / "overlays" / "supervisor.config.toml").read_text()
         self.assertIn("Run writable Peers in parallel only", lead)
@@ -831,7 +916,8 @@ class PublicInstallTransactionTests(unittest.TestCase):
             "if [ \"${VERIFY_FAIL:-0}\" = 1 ]; then exit 23; fi\n"
             "test -f \"$HOME/.paseo/config.json\"\n"
             "test -f \"$HOME/.codex-runtime/supervisor/config.toml\"\n"
-            "test -f \"$HOME/.codex-runtime/lead/config.toml\"\n"
+            "test -f \"$HOME/.config/codex-room/overlays/lead.claude.json\"\n"
+            "test ! -e \"$HOME/.codex-runtime/lead/config.toml\"\n"
             "test -f \"$HOME/.codex-runtime/peer/config.toml\"\n",
         )
 
@@ -867,7 +953,7 @@ class PublicInstallTransactionTests(unittest.TestCase):
         generated = self.home / ".codex-runtime"
         first_configs = {
             role: (generated / role / "config.toml").read_bytes()
-            for role in ("supervisor", "lead", "peer")
+            for role in ("supervisor", "peer")
         }
         second = self.run_install(("--apply",), env)
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
@@ -880,6 +966,33 @@ class PublicInstallTransactionTests(unittest.TestCase):
         self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
         self.assertEqual((self.root / "verify.log").read_text().splitlines()[-1], "--live")
 
+    def test_apply_keeps_daemon_owned_plugin_config(self) -> None:
+        paseo = self.make_fake_paseo()
+        verifier = self.make_fake_verifier()
+        env = self.lifecycle_env(paseo, verifier)
+        first = self.run_install(("--apply",), env)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        config_path = self.home / ".paseo" / "config.json"
+        # The daemon records installed plugins in config.json itself.
+        installed = json.loads(config_path.read_text())
+        plugins = {"browser-prompt": {"source": "directory", "path": "/p/checkout", "enabled": True}}
+        installed["plugins"] = plugins
+        installed["pluginsEnabled"] = True
+        installed["agents"]["providers"]["claude-lead"]["command"] = ["stale"]
+        config_path.write_text(json.dumps(installed))
+        second = self.run_install(("--apply",), env)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        reinstalled = json.loads(config_path.read_text())
+        self.assertEqual(reinstalled["plugins"], plugins)
+        self.assertIs(reinstalled["pluginsEnabled"], True)
+        # Everything else still comes from the template.
+        self.assertEqual(reinstalled["agents"]["providers"]["claude-lead"]["command"][1:], ["lead", "--chrome"])
+        third = self.run_install(("--apply",), env)
+        self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
+        self.assertEqual(json.loads(config_path.read_text()), reinstalled)
+        planned = self.run_install((), env)
+        self.assertIn(f"UNCHANGED {config_path}", planned.stdout)
+
     def test_default_plan_is_complete_and_non_mutating(self) -> None:
         paseo = self.make_fake_paseo()
         verifier = self.make_fake_verifier()
@@ -888,7 +1001,8 @@ class PublicInstallTransactionTests(unittest.TestCase):
         planned = self.run_install((), env)
         self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
         self.assertIn("PREFLIGHT", planned.stdout)
-        self.assertIn("supervisor, lead, peer", planned.stdout)
+        self.assertIn("supervisor, peer", planned.stdout)
+        self.assertIn("Claude seats (supervisor, lead, peer)", planned.stdout)
         self.assertIn("rollback on failure", planned.stdout)
         self.assertEqual(self.tree_snapshot(self.home), before)
 
@@ -947,7 +1061,7 @@ class PublicInstallTransactionTests(unittest.TestCase):
         for _ in range(2):
             result = self.run_install(("--apply",), env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for role in ("supervisor", "lead", "peer"):
+        for role in ("supervisor", "peer"):
             runtime_hooks = self.home / ".codex-runtime" / role / "hooks.json"
             result = subprocess.run(
                 [str(self.home / ".local/bin/codex-room-sync"), role],
@@ -959,7 +1073,7 @@ class PublicInstallTransactionTests(unittest.TestCase):
         hooks.write_text('{"hooks": {}}\n')
         result = self.run_install(("--apply",), env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for role in ("supervisor", "lead", "peer"):
+        for role in ("supervisor", "peer"):
             runtime_hooks = self.home / ".codex-runtime" / role / "hooks.json"
             self.assertTrue(runtime_hooks.is_symlink())
             self.assertEqual(runtime_hooks.resolve(), hooks.resolve())
@@ -986,7 +1100,7 @@ class PublicInstallTransactionTests(unittest.TestCase):
         for _ in range(2):
             result = self.run_install(("--apply",), env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            for role in ("supervisor", "lead", "peer"):
+            for role in ("supervisor", "peer"):
                 config = self.home / ".codex-runtime" / role / "config.toml"
                 parsed = subprocess.run(
                     [env["CODEX_ROOM_TOML_PYTHON"], "-c",
@@ -1001,17 +1115,17 @@ class PublicInstallTransactionTests(unittest.TestCase):
         self.assertEqual(self.tree_snapshot(self.home / ".codex"), original)
 
     def test_redirected_active_runtime_role_fails_before_publication(self) -> None:
-        redirected = self.root / "redirected-lead"
+        redirected = self.root / "redirected-peer"
         redirected.mkdir()
         (redirected / "private.sqlite").write_bytes(b"private\x00")
         runtime_root = self.home / ".codex-runtime"
         runtime_root.mkdir()
-        (runtime_root / "lead").symlink_to(redirected, target_is_directory=True)
+        (runtime_root / "peer").symlink_to(redirected, target_is_directory=True)
         paseo = self.make_fake_paseo()
         verifier = self.make_fake_verifier()
         failed = self.run_install(("--apply",), self.lifecycle_env(paseo, verifier))
         self.assertNotEqual(failed.returncode, 0)
-        self.assertTrue((runtime_root / "lead").is_symlink())
+        self.assertTrue((runtime_root / "peer").is_symlink())
         self.assertEqual((redirected / "private.sqlite").read_bytes(), b"private\x00")
         self.assertFalse((self.home / "projects").exists())
 
@@ -1071,7 +1185,7 @@ class PublicInstallTransactionTests(unittest.TestCase):
             self.root / "failing-sync",
             "#!/bin/sh\n"
             "set -eu\n"
-            "if [ \"$1\" = lead ]; then exit 29; fi\n"
+            "if [ \"$1\" = peer ]; then exit 29; fi\n"
             f"exec \"{SYNC}\" \"$@\"\n",
         )
         failed = self.run_install(("--apply",), {**env, "CODEX_ROOM_SYNC_BIN": str(failing_sync)})
@@ -1104,7 +1218,7 @@ class PublicInstallTransactionTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         checkout = self.home / "projects/supervisors/paseo"
         runtime_root = self.home / ".codex-runtime"
-        for role in ("supervisor", "lead", "peer"):
+        for role in ("supervisor", "peer"):
             (runtime_root / role).chmod(0o755)
         runtime_root.chmod(0o755)
         private = checkout / "node_modules/operator-private.bin"
@@ -1119,7 +1233,7 @@ class PublicInstallTransactionTests(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(self.tree_snapshot(checkout), before)
         self.assertEqual(runtime_root.stat().st_mode & 0o777, 0o755)
-        for role in ("supervisor", "lead", "peer"):
+        for role in ("supervisor", "peer"):
             self.assertEqual((runtime_root / role).stat().st_mode & 0o777, 0o755)
 
     def test_incomplete_paseo_checkout_snapshot_never_deletes_original(self) -> None:
@@ -1214,7 +1328,7 @@ class PublicInstallTransactionTests(unittest.TestCase):
             "#!/bin/sh\n"
             "set -eu\n"
             "test -f \"$HOME/.paseo/config.json\"\n"
-            "for role in supervisor lead peer; do\n"
+            "for role in supervisor peer; do\n"
             "  test -f \"$CODEX_ROOM_RUNTIME_ROOT/$role/config.toml\"\n"
             "done\n",
         )
@@ -1228,8 +1342,8 @@ class PublicInstallTransactionTests(unittest.TestCase):
         completed = self.run_install(("--apply",), env)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertTrue((runtime / "supervisor/config.toml").is_file())
-        self.assertTrue((runtime / "lead/config.toml").is_file())
         self.assertTrue((runtime / "peer/config.toml").is_file())
+        self.assertFalse((runtime / "lead").exists())
         self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
 
     def test_rendered_historical_phase2_files_are_retired(self) -> None:
@@ -1364,7 +1478,7 @@ class RuntimeGenerationTests(unittest.TestCase):
                 ]
             )
         )
-        for role in ("supervisor", "lead", "peer"):
+        for role in ("supervisor", "peer"):
             shutil.copyfile(
                 ROOM / "overlays" / f"{role}.config.toml",
                 self.canonical / f"{role}.config.toml",
@@ -1397,7 +1511,6 @@ class RuntimeGenerationTests(unittest.TestCase):
     def test_all_roles_generate_isolated_configs(self) -> None:
         expected = {
             "supervisor": ("gpt-6.1-sol", "medium"),
-            "lead": ("gpt-6-astra", "medium"),
             "peer": ("gpt-6.1-sol", "medium"),
         }
         for role, (model, effort) in expected.items():
@@ -1425,7 +1538,7 @@ class RuntimeGenerationTests(unittest.TestCase):
             self.assertTrue(all(model["multi_agent_version"] is None for model in catalog["models"]))
         self.assertEqual(
             sorted(path.name for path in (self.root / ".runtime").iterdir()),
-            ["lead", "peer", "supervisor"],
+            ["peer", "supervisor"],
         )
 
     def test_repeated_generation_preserves_role_isolation_and_legacy_trees(self) -> None:
@@ -1441,10 +1554,10 @@ class RuntimeGenerationTests(unittest.TestCase):
             }
 
         first_configs = {}
-        for role in ("supervisor", "lead", "peer"):
+        for role in ("supervisor", "peer"):
             runtime = self.run_sync(role)
             first_configs[role] = (runtime / "config.toml").read_bytes()
-        for role in ("supervisor", "lead", "peer"):
+        for role in ("supervisor", "peer"):
             runtime = self.run_sync(role)
             self.assertEqual((runtime / "config.toml").read_bytes(), first_configs[role])
             self.assertEqual((runtime / "plugins").resolve(), (self.canonical / "plugins").resolve())
@@ -1469,15 +1582,15 @@ class RuntimeGenerationTests(unittest.TestCase):
             self.assertEqual(marker.read_bytes(), b"unchanged\x00")
 
     def test_sync_and_normal_launcher_reject_redirected_active_role(self) -> None:
-        redirected = self.root / "redirected-lead"
+        redirected = self.root / "redirected-peer"
         redirected.mkdir()
         marker = redirected / "private"
         marker.write_bytes(b"do not touch\x00")
         runtime_root = self.root / ".runtime"
         runtime_root.mkdir()
-        (runtime_root / "lead").symlink_to(redirected, target_is_directory=True)
+        (runtime_root / "peer").symlink_to(redirected, target_is_directory=True)
 
-        direct = self.run_sync_process("lead")
+        direct = self.run_sync_process("peer")
         self.assertNotEqual(direct.returncode, 0)
         self.assertIn("runtime role directory must not be a symlink", direct.stderr)
         self.assertEqual(marker.read_bytes(), b"do not touch\x00")
@@ -1494,15 +1607,15 @@ class RuntimeGenerationTests(unittest.TestCase):
             "CODEX_BIN": str(fake_codex),
         }
         launched = subprocess.run(
-            [str(LAUNCHER), "lead"], env=env, capture_output=True, text=True
+            [str(LAUNCHER), "peer"], env=env, capture_output=True, text=True
         )
         self.assertEqual(launched.returncode, 2)
         self.assertIn("runtime role directory must not be a symlink", launched.stderr)
         self.assertFalse(codex_marker.exists())
         self.assertEqual(marker.read_bytes(), b"do not touch\x00")
 
-        (runtime_root / "lead").unlink()
-        (runtime_root / "lead").mkdir()
+        (runtime_root / "peer").unlink()
+        (runtime_root / "peer").mkdir()
         swapping_sync = self.root / "swapping-sync"
         swapping_sync.write_text(
             "#!/usr/bin/env python3\n"
@@ -1515,12 +1628,12 @@ class RuntimeGenerationTests(unittest.TestCase):
         env.update(
             {
                 "CODEX_ROOM_SYNC_BIN": str(swapping_sync),
-                "ROLE_HOME": str(runtime_root / "lead"),
+                "ROLE_HOME": str(runtime_root / "peer"),
                 "REDIRECT_TARGET": str(redirected),
             }
         )
         swapped = subprocess.run(
-            [str(LAUNCHER), "lead"], env=env, capture_output=True, text=True
+            [str(LAUNCHER), "peer"], env=env, capture_output=True, text=True
         )
         self.assertEqual(swapped.returncode, 2)
         self.assertIn("runtime role directory became a symlink", swapped.stderr)
@@ -1528,7 +1641,7 @@ class RuntimeGenerationTests(unittest.TestCase):
         self.assertEqual(marker.read_bytes(), b"do not touch\x00")
 
     def test_sync_runs_without_workflow_assets_and_preserves_private_files(self) -> None:
-        runtime = self.root / ".runtime" / "lead"
+        runtime = self.root / ".runtime" / "peer"
         runtime.mkdir(parents=True)
         private_notebook = runtime / "SUPERVISOR_NOTEBOOK.md"
         private_notebook.write_bytes(b"private notebook\x00")
@@ -1537,7 +1650,7 @@ class RuntimeGenerationTests(unittest.TestCase):
         private_workflow_target.write_bytes(b"private workflow\x00")
         private_workflow.symlink_to(private_workflow_target)
 
-        self.run_sync("lead")
+        self.run_sync("peer")
 
         self.assertEqual(private_notebook.read_bytes(), b"private notebook\x00")
         self.assertTrue(private_workflow.is_symlink())
@@ -1548,6 +1661,137 @@ class RuntimeGenerationTests(unittest.TestCase):
         runtime = self.run_sync("supervisor")
         self.assertIn("[mcp_servers.example]", (runtime / "config.toml").read_text())
         self.assertFalse((runtime / "SUPERVISOR_NOTEBOOK.md").exists())
+
+
+class ClaudeRuntimeGenerationTests(unittest.TestCase):
+    """Claude seats for all three roles, generated from the repository overlays."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.claude_home = self.root / "claude"
+        self.claude_home.mkdir()
+        (self.claude_home / "settings.json").write_text(json.dumps({
+            "theme": "dark",
+            "permissions": {"allow": ["Agent", "Bash(git status)"], "deny": ["Bash(rm -rf /)"]},
+        }))
+        (self.claude_home / ".credentials.json").write_text("{}\n")
+        self.runtime_root = self.root / "claude-runtime"
+        self.env = {
+            **os.environ,
+            "CODEX_ROOM_CONFIG_HOME": str(ROOM),
+            "CLAUDE_ROOM_CANONICAL_HOME": str(self.claude_home),
+            "CLAUDE_ROOM_RUNTIME_ROOT": str(self.runtime_root),
+            "CLAUDE_ROOM_OAUTH_TOKEN_FILE": str(self.root / "missing-oauth-token"),
+        }
+        self.env.pop("CODEX_ROOM_LAB_ROOT", None)
+        self.env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+
+    def sync(self, role: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([str(CLAUDE_SYNC), role], env=env or self.env, capture_output=True, text=True)
+
+    def test_supervisor_and_peer_seats_reuse_codex_role_instructions(self) -> None:
+        for role, model in (("supervisor", "claude-opus-5-5"), ("peer", "claude-sonnet-5-5")):
+            with self.subTest(role=role):
+                result = self.sync(role)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                runtime = self.runtime_root / role
+                settings = json.loads((runtime / "settings.json").read_text())
+                self.assertEqual(settings["model"], model)
+                self.assertEqual(settings["theme"], "dark")
+                for tool in ("Agent", "Task", "Workflow", "TeamCreate", "CronCreate"):
+                    self.assertIn(tool, settings["permissions"]["deny"])
+                self.assertIn("Bash(rm -rf /)", settings["permissions"]["deny"])
+                self.assertEqual(settings["permissions"]["allow"], ["Bash(git status)"])
+                with (ROOM / "overlays" / f"{role}.config.toml").open("rb") as stream:
+                    expected = tomllib.load(stream)["developer_instructions"].strip()
+                memory = (runtime / "CLAUDE.md").read_text()
+                self.assertTrue(memory.startswith(expected))
+                self.assertIn("Native Claude Code subagents", memory)
+                self.assertEqual(
+                    (runtime / ".credentials.json").resolve(),
+                    (self.claude_home / ".credentials.json").resolve(),
+                )
+                self.assertEqual((runtime / "settings.json").stat().st_mode & 0o777, 0o600)
+
+    def test_peer_and_lead_seats_carry_checkpoint_and_provider_handoff(self) -> None:
+        for role in ("peer", "lead"):
+            self.assertEqual(self.sync(role).returncode, 0)
+        peer = (self.runtime_root / "peer/CLAUDE.md").read_text()
+        lead = (self.runtime_root / "lead/CLAUDE.md").read_text()
+        self.assertIn("git rev-parse --git-path codex-room/progress.md", peer)
+        self.assertIn("take over the same write scope", peer)
+        self.assertIn("create one replacement on the other Peer provider", lead)
+        self.assertIn("Do not switch providers for a\ntechnical failure", lead)
+        protocol = (ROOM / "workflow/WORKSPACE_PROTOCOL.md").read_text()
+        self.assertIn("never committed", protocol)
+        self.assertIn("A technical failure is not a provider stop", protocol)
+        self.assertIn("keeps its assignment\n  until it returns a candidate or signal", protocol)
+        self.assertIn("send new briefs to `codex-peer`", lead)
+
+    def test_unreadable_role_overlay_fails_without_echoing_content(self) -> None:
+        room = self.root / "room"
+        shutil.copytree(ROOM, room)
+        env = {**self.env, "CODEX_ROOM_CONFIG_HOME": str(room)}
+        overlay = room / "overlays/peer.config.toml"
+        overlay.write_text('developer_instructions = """PRIVATE_SENTINEL\n')
+        result = self.sync("peer", env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot read role overlay", result.stderr)
+        self.assertNotIn("PRIVATE_SENTINEL", result.stderr)
+        overlay.write_text('model = "x"\n')
+        result = self.sync("peer", env)
+        self.assertIn("developer_instructions must be a nonempty string", result.stderr)
+        self.assertFalse((self.runtime_root / "peer").exists())
+
+    def test_launcher_starts_each_claude_seat_in_its_own_config_dir(self) -> None:
+        fake_claude = self.root / "claude-bin"
+        fake_claude.write_text('#!/bin/sh\nprintf "%s %s\\n" "$CLAUDE_CONFIG_DIR" "$*" >>"$LAUNCH_LOG"\n')
+        fake_claude.chmod(0o755)
+        log = self.root / "launches.log"
+        env = {**self.env, "CLAUDE_BIN": str(fake_claude), "LAUNCH_LOG": str(log),
+               "CLAUDE_ROOM_SYNC_BIN": str(CLAUDE_SYNC)}
+        for role in ("supervisor", "lead", "peer"):
+            subprocess.run([str(CLAUDE_LAUNCHER), role, "--print"], env=env, check=True, capture_output=True, text=True)
+        self.assertEqual(log.read_text().splitlines(), [
+            f"{self.runtime_root / role} --print" for role in ("supervisor", "lead", "peer")
+        ])
+        for legacy_role in ("review", "harness"):
+            rejected = subprocess.run([str(CLAUDE_LAUNCHER), legacy_role], env=env, capture_output=True, text=True)
+            self.assertEqual(rejected.returncode, 2)
+
+    def test_launcher_exports_long_lived_token_from_private_file(self) -> None:
+        fake_claude = self.root / "claude-bin"
+        fake_claude.write_text('#!/bin/sh\nprintf "%s\\n" "${CLAUDE_CODE_OAUTH_TOKEN:-none}" >>"$LAUNCH_LOG"\n')
+        fake_claude.chmod(0o755)
+        log = self.root / "launches.log"
+        token_file = self.root / "oauth-token"
+        env = {**self.env, "CLAUDE_BIN": str(fake_claude), "LAUNCH_LOG": str(log),
+               "CLAUDE_ROOM_SYNC_BIN": str(CLAUDE_SYNC), "CLAUDE_ROOM_OAUTH_TOKEN_FILE": str(token_file)}
+
+        def launch(extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([str(CLAUDE_LAUNCHER), "peer"], env={**env, **(extra or {})},
+                                  capture_output=True, text=True)
+
+        self.assertEqual(launch().returncode, 0)
+        token_file.write_text("sk-ant-oat01-SENTINEL\n")
+        token_file.chmod(0o600)
+        self.assertEqual(launch().returncode, 0)
+        self.assertEqual(launch({"CLAUDE_CODE_OAUTH_TOKEN": "from-env"}).returncode, 0)
+        self.assertEqual(log.read_text().splitlines(), ["none", "sk-ant-oat01-SENTINEL", "from-env"])
+
+        token_file.chmod(0o644)
+        rejected = launch()
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("chmod 600", rejected.stderr)
+        self.assertNotIn("SENTINEL", rejected.stderr + rejected.stdout)
+        token_file.chmod(0o600)
+        token_file.write_text("\n")
+        self.assertIn("is empty", launch().stderr)
+        self.assertEqual(len(log.read_text().splitlines()), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

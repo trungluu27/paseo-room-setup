@@ -1,13 +1,14 @@
 [repository]
 url = "https://github.com/getpaseo/paseo.git"
-release_tag = "v0.8.0"
+release_tag = "v0.11.4"
 branch = "main"
-verified_commit = "b8e24677e12b226c7c38c1c3a40649daa9f1152f"
-verified_describe = "v0.8.0"
+verified_commit = "dc5b02f7d7c120baea380d76def8b968020d8823"
+verified_describe = "v0.11.4"
 
 [install]
 target = "~/projects/supervisors/paseo"
 cli_entrypoint = "packages/cli/bin/paseo"
 desktop_app = "/Applications/Paseo.app"
+desktop_app_linux = "~/.local/opt/paseo-desktop"
 paseo_home = "~/.paseo"
 listen = "127.0.0.1:6767"

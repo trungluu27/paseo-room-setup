@@ -90,11 +90,16 @@ while IFS='|' read -r source target mode; do
 done <<'EOF'
 .config/codex-room/model-instructions.md|.config/codex-room/model-instructions.md|644
 .config/codex-room/overlays/supervisor.config.toml|.config/codex-room/overlays/supervisor.config.toml|600
-.config/codex-room/overlays/lead.config.toml|.config/codex-room/overlays/lead.config.toml|600
+.config/codex-room/overlays/supervisor.claude.json|.config/codex-room/overlays/supervisor.claude.json|600
+.config/codex-room/overlays/lead.claude.json|.config/codex-room/overlays/lead.claude.json|600
+.config/codex-room/overlays/lead.claude.md|.config/codex-room/overlays/lead.claude.md|600
 .config/codex-room/overlays/peer.config.toml|.config/codex-room/overlays/peer.config.toml|600
+.config/codex-room/overlays/peer.claude.json|.config/codex-room/overlays/peer.claude.json|600
 .config/codex-room/workflow/WORKSPACE_PROTOCOL.md|.config/codex-room/workflow/WORKSPACE_PROTOCOL.md|644
 .local/bin/codex-room|.local/bin/codex-room|755
 .local/bin/codex-room-sync|.local/bin/codex-room-sync|755
+.local/bin/claude-room|.local/bin/claude-room|755
+.local/bin/claude-room-sync|.local/bin/claude-room-sync|755
 .local/bin/paseo-local-update|.local/bin/paseo-local-update|755
 .paseo/config.json.template|.paseo/config.json|600
 EOF
@@ -105,6 +110,7 @@ EOF
 for obsolete in \
   .config/codex-room/overlays/review.config.toml \
   .config/codex-room/overlays/harness.config.toml \
+  .config/codex-room/overlays/lead.config.toml \
   .config/codex-room/paseo.phase2-coexist.candidate.json \
   .config/codex-room/paseo.phase2-hard-cut.candidate.json \
   .local/bin/codex-room-hard-cut \

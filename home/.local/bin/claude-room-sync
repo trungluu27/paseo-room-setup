@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Materialize an isolated Claude Room role CLAUDE_CONFIG_DIR."""
+
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import tomllib
+
+
+# Role -> (settings overlay, instructions source). Supervisor and Peer reuse the
+# developer_instructions of their Codex overlay so a Codex and a Claude seat of
+# the same role cannot drift apart; the Lead is Claude-only.
+ROLE_FILES = {
+    "supervisor": ("supervisor.claude.json", "supervisor.config.toml"),
+    "lead": ("lead.claude.json", "lead.claude.md"),
+    "peer": ("peer.claude.json", "peer.config.toml"),
+}
+CLAUDE_RUNTIME_NOTE = """
+Native Claude Code subagents, agent teams, workflows, scheduled or remote
+triggers are disabled in this runtime.
+"""
+# Native multi-agent and out-of-room automation tools. The role overlay may add
+# more; these are always denied so a customized overlay cannot re-enable them.
+NATIVE_AGENT_TOOLS = (
+    "Agent",
+    "Task",
+    "Workflow",
+    "TeamCreate",
+    "TeamDelete",
+    "SendMessage",
+    "RemoteTrigger",
+    "CronCreate",
+    "ScheduleWakeup",
+)
+OPTIONAL_SHARED_CLAUDE_RESOURCES = (".credentials.json", "skills", "plugins", "commands")
+# A token refresh may rewrite the shared credentials file in place of the link.
+# The role then keeps its own login instead of failing every launch.
+ROLE_OWNABLE_RESOURCES = (".credentials.json",)
+
+
+def resolved_path(env_name: str, default: pathlib.Path) -> pathlib.Path:
+    configured = os.environ.get(env_name)
+    return pathlib.Path(configured).expanduser().resolve() if configured else default.resolve()
+
+
+def deployment_paths() -> dict[str, pathlib.Path]:
+    lab = os.environ.get("CODEX_ROOM_LAB_ROOT")
+    if lab:
+        root = pathlib.Path(lab).expanduser().resolve()
+        return {
+            "overlays": root / "canonical",
+            "claude_shared": root / "canonical" / "claude",
+            "runtime": resolved_path("CLAUDE_ROOM_RUNTIME_ROOT", root / ".claude-runtime"),
+        }
+
+    home = pathlib.Path.home()
+    room_config = resolved_path("CODEX_ROOM_CONFIG_HOME", home / ".config" / "codex-room")
+    return {
+        "overlays": room_config / "overlays",
+        "claude_shared": resolved_path("CLAUDE_ROOM_CANONICAL_HOME", home / ".claude"),
+        "runtime": resolved_path("CLAUDE_ROOM_RUNTIME_ROOT", home / ".claude-runtime"),
+    }
+
+
+def read_overlay(path: pathlib.Path) -> dict:
+    overlay = json.loads(path.read_text())
+    if not isinstance(overlay, dict):
+        raise SystemExit(f"Claude overlay must be a JSON object: {path}")
+    for key in ("model", "effort"):
+        if not isinstance(overlay.get(key), str) or not overlay[key].strip():
+            raise SystemExit(f"Claude overlay {path}: {key} must be a nonempty string")
+    if not isinstance(overlay.get("settings", {}), dict):
+        raise SystemExit(f"Claude overlay {path}: settings must be an object")
+    return overlay
+
+
+def role_instructions(path: pathlib.Path) -> str:
+    if path.suffix != ".toml":
+        return path.read_text()
+    try:
+        with path.open("rb") as stream:
+            instructions = tomllib.load(stream).get("developer_instructions")
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"cannot read role overlay {path} ({type(error).__name__})")
+    if not isinstance(instructions, str) or not instructions.strip():
+        raise SystemExit(f"role overlay {path}: developer_instructions must be a nonempty string")
+    return instructions.strip() + "\n" + CLAUDE_RUNTIME_NOTE
+
+
+def operator_settings(claude_shared: pathlib.Path) -> dict:
+    path = claude_shared / "settings.json"
+    if not path.exists():
+        return {}
+    try:
+        settings = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        # Do not echo operator settings, which can carry tokens in env values.
+        raise SystemExit(f"cannot read operator Claude settings {path} ({type(error).__name__})")
+    if not isinstance(settings, dict):
+        raise SystemExit(f"operator Claude settings must be a JSON object: {path}")
+    return settings
+
+
+def merge(base: dict, overlay: dict) -> dict:
+    merged = dict(base)
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def role_settings(base: dict, overlay: dict) -> dict:
+    settings = merge(base, overlay.get("settings", {}))
+    settings["model"] = overlay["model"]
+    permissions = settings.get("permissions")
+    if not isinstance(permissions, dict):
+        permissions = {}
+    deny: list[str] = []
+    for source in (base.get("permissions", {}).get("deny", []) if isinstance(base.get("permissions"), dict) else [],
+                   overlay.get("settings", {}).get("permissions", {}).get("deny", []),
+                   NATIVE_AGENT_TOOLS):
+        for rule in source:
+            if isinstance(rule, str) and rule not in deny:
+                deny.append(rule)
+    permissions["deny"] = deny
+    allow = permissions.get("allow")
+    if isinstance(allow, list):
+        permissions["allow"] = [rule for rule in allow if rule.split("(", 1)[0] not in NATIVE_AGENT_TOOLS]
+    settings["permissions"] = permissions
+    return settings
+
+
+def role_memory(instructions: str, claude_shared: pathlib.Path) -> str:
+    memory = instructions.rstrip() + "\n"
+    operator_memory = claude_shared / "CLAUDE.md"
+    if operator_memory.is_file():
+        memory += f"\n# Operator instructions\n\n@{operator_memory}\n"
+    return memory
+
+
+def shared_claude_resources(claude_shared: pathlib.Path) -> tuple[str, ...]:
+    resources = []
+    for name in OPTIONAL_SHARED_CLAUDE_RESOURCES:
+        target = claude_shared / name
+        if target.is_symlink() and not target.exists():
+            raise SystemExit(f"shared target is a dangling link: {target}")
+        if target.exists():
+            resources.append(name)
+    return tuple(resources)
+
+
+def preflight_link(runtime: pathlib.Path, name: str) -> None:
+    path = runtime / name
+    if path.exists() and not path.is_symlink() and name not in ROLE_OWNABLE_RESOURCES:
+        raise SystemExit(f"refusing to replace non-symlink runtime path: {path}")
+
+
+def safe_link(runtime: pathlib.Path, name: str, target: pathlib.Path) -> None:
+    path = runtime / name
+    if path.is_symlink() and path.resolve() == target.resolve():
+        return
+    if path.exists() and not path.is_symlink():
+        print(f"keeping role-owned runtime file: {path}", file=sys.stderr)
+        return
+    if path.is_symlink():
+        path.unlink()
+    path.symlink_to(target)
+
+
+def write_atomic(target: pathlib.Path, content: str) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=f"{target.stem}.", suffix=target.suffix, dir=target.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(content)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, target)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def main() -> None:
+    if len(sys.argv) != 2 or sys.argv[1] not in ROLE_FILES:
+        raise SystemExit(f"usage: {sys.argv[0]} <{'|'.join(ROLE_FILES)}>")
+    role = sys.argv[1]
+    paths = deployment_paths()
+    runtime_root = paths["runtime"]
+    runtime = runtime_root / role
+    if runtime.is_symlink():
+        raise SystemExit(f"runtime role directory must not be a symlink: {runtime}")
+    settings_file, memory_file = ROLE_FILES[role]
+    overlay = read_overlay(paths["overlays"] / settings_file)
+    instructions = role_instructions(paths["overlays"] / memory_file)
+    settings = role_settings(operator_settings(paths["claude_shared"]), overlay)
+    memory = role_memory(instructions, paths["claude_shared"])
+
+    shared_resources = shared_claude_resources(paths["claude_shared"])
+    for name in shared_resources:
+        preflight_link(runtime, name)
+    for name in ("settings.json", "CLAUDE.md"):
+        path = runtime / name
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise SystemExit(f"managed runtime output is an unsafe obstacle: {path}")
+
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    runtime_root.chmod(0o700)
+    runtime.mkdir(exist_ok=True)
+    runtime.chmod(0o700)
+    write_atomic(runtime / "settings.json", json.dumps(settings, indent=2) + "\n")
+    write_atomic(runtime / "CLAUDE.md", memory)
+    for name in shared_resources:
+        safe_link(runtime, name, paths["claude_shared"] / name)
+    # Claude Code reserves stdout for the SDK stream-json protocol. Keep sync
+    # diagnostics on stderr so the launcher cannot corrupt the provider stream.
+    print(runtime, file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

@@ -61,6 +61,47 @@ the plan, update the existing issue or project document, including outdated
 task descriptions and completion criteria. Record the decision and its reason
 there; do not leave it only in chat or create a duplicate tracker.
 
+## Checkpoints and provider handoff
+
+Supervisor and Peer can run on Codex (`codex-supervisor`, `codex-peer`) or
+Claude Code (`claude-supervisor`, `claude-peer`) with the same role contract.
+A seat that stops for a provider reason (usage limit, quota, rate limit, or
+expired login) cannot carry its conversation to the other provider. Only what
+was written down survives, so a writable Peer keeps a checkpoint.
+
+- A writable Peer in a Git worktree keeps its checkpoint at
+  `$(git rev-parse --git-path codex-room/progress.md)`: inside the Git
+  directory, private to that worktree, and never committed. Without a Git
+  worktree, ask Lead for the location before writing.
+- Update it after each meaningful step and before any long-running command:
+  the brief's outcome, what is done and verified, what is in progress, the
+  next step, open decisions, and the commands needed to reproduce the current
+  state. Keep it short and replace stale content; it is a recovery note, not
+  a log or a handoff.
+- On a provider stop, Lead confirms the stopped Peer is no longer running, then
+  creates one replacement Peer on the other provider in the same worktree. The
+  replacement brief repeats the original brief and names the checkpoint, the
+  base, and the stopped agent's ID for reading its recent activity. The
+  replacement inspects `git status`, the diff, and the checkpoint, repeats any
+  unverified step, and inherits write ownership. Lead records the change in
+  the project status source and tells Human which provider now carries the
+  work, because cost moves with it.
+- Codex is the default seat; a Claude seat is the fallback for interrupted
+  work. When Codex is available again, a replacement keeps its assignment
+  until it returns a candidate or signal: every switch loses unwritten
+  reasoning and moves write ownership again. New briefs go to the Codex seat.
+  Switch an unfinished assignment back only at a natural stop (committed
+  partial work, current checkpoint, no command running) when Human asks for
+  it or the remaining work is long enough for cost to matter.
+- A technical failure is not a provider stop: route it as `BLOCKED`,
+  `REOPEN_REQUEST`, or a Lead decision, not as a provider switch.
+- A replacement Supervisor reads current room state and creates its own
+  heartbeat; Paseo heartbeats wake only the agent that created them. It asks
+  Human to remove the stopped Supervisor's heartbeat or archive that agent,
+  since only its owner can delete it. Switching back follows the same rule:
+  stop the Claude Supervisor and remove its heartbeat before a Codex Supervisor
+  takes the scope, so one Supervisor watches each scope.
+
 ## Evidence and handoff
 
 Identify the exact candidate, verification environment, reproduction steps,

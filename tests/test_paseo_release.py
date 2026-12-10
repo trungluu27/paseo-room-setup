@@ -42,7 +42,7 @@ class PaseoReleaseTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git(self.target, "rev-parse", "HEAD"), self.release)
         self.assertEqual(self.git(self.target, "remote"), "origin")
-        self.assertEqual(self.git(self.target, "rev-parse", "v0.8.0^{commit}"), self.release)
+        self.assertEqual(self.git(self.target, "rev-parse", "v0.11.4^{commit}"), self.release)
 
     def test_transaction_restores_clean_official_checkout_to_release_tag(self):
         subprocess.run(["git", "clone", "-q", str(self.remote), str(self.target)], check=True)
@@ -70,23 +70,23 @@ class PaseoReleaseTests(unittest.TestCase):
         self.assertFalse((self.target / "post-release-change").exists())
 
     def test_annotated_release_tag_uses_peeled_commit(self):
-        self.git(self.remote, "tag", "-d", "v0.8.0")
+        self.git(self.remote, "tag", "-d", "v0.11.4")
         self.git(self.remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                 "tag", "-a", "v0.8.0", self.release, "-m", "Stable release")
+                 "tag", "-a", "v0.11.4", self.release, "-m", "Stable release")
         result = self.run_helper()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.git(self.target, "cat-file", "-t", "v0.8.0"), "tag")
+        self.assertEqual(self.git(self.target, "cat-file", "-t", "v0.11.4"), "tag")
         result = self.run_helper()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.git(self.target, "cat-file", "-t", "v0.8.0"), "tag")
+        self.assertEqual(self.git(self.target, "cat-file", "-t", "v0.11.4"), "tag")
 
     def test_missing_moved_or_prerelease_tag_fails_before_install(self):
-        for tag in ("v0.8.1", "v0.8.0-beta.1", "main"):
+        for tag in ("v0.11.5", "v0.11.4-beta.1", "main"):
             with self.subTest(tag=tag):
                 result = self.run_helper(PASEO_RELEASE_TAG=tag)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.target.exists())
-        self.git(self.remote, "tag", "-f", "v0.8.0", self.first)
+        self.git(self.remote, "tag", "-f", "v0.11.4", self.first)
         result = self.run_helper()
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.target.exists())
@@ -189,7 +189,7 @@ class PaseoReleaseTests(unittest.TestCase):
             file.write_text(file.read_text().replace(OLD_FORK, fork))
         manifest = copy / "paseo/source.toml"
         manifest.write_text(manifest.read_text().replace(
-            "b8e24677e12b226c7c38c1c3a40649daa9f1152f", self.release))
+            "dc5b02f7d7c120baea380d76def8b968020d8823", self.release))
         before = lifecycle.tree_snapshot(self.target)
         env = {**self.env, **lifecycle.lifecycle_env(helper, lifecycle.make_fake_verifier()),
                "VERIFY_FAIL": "1"}
@@ -214,7 +214,7 @@ class PaseoReleaseTests(unittest.TestCase):
 set -eu
 if [ "${1:-}" = ls-remote ]; then
   "$REAL_GIT" "$@"
-  "$REAL_GIT" -C "$TEST_REMOTE" update-ref refs/tags/v0.8.0 "$TEST_FIRST"
+  "$REAL_GIT" -C "$TEST_REMOTE" update-ref refs/tags/v0.11.4 "$TEST_FIRST"
 else
   exec "$REAL_GIT" "$@"
 fi
@@ -226,10 +226,71 @@ fi
         self.assertFalse(self.target.exists())
         self.assertFalse((self.root / "npm.log").exists())
 
+    def linux_updater(self, *args, **env):
+        restrict = self.root / "apparmor-restrict"
+        restrict.write_text("1\n")
+        return subprocess.run([str(ROOT / "home/.local/bin/paseo-local-update"), *args],
+                              env={**self.env, "PASEO_DESKTOP_PLATFORM": "Linux",
+                                   "PASEO_APPARMOR_RESTRICT_FILE": str(restrict),
+                                   "PASEO_INSTALLED_APP": str(self.root / "opt/paseo-desktop"), **env},
+                              text=True, capture_output=True)
+
+    def test_linux_updater_builds_when_apparmor_restricts_user_namespaces(self):
+        # Paseo's Linux launcher falls back on its own, so a restricted host
+        # must not block the build or demand sudo.
+        subprocess.run(["git", "clone", "-q", str(self.remote), str(self.target)], check=True)
+        sentinel = self.fixtures.executable(self.root / "sentinel-npm", '''#!/bin/sh
+if [ "${1:-}" = --version ]; then echo 10.9.2; exit 0; fi
+printf '%s\\n' "$*" > "$NPM_LOG"
+exit 17
+''')
+        result = self.linux_updater(PASEO_NPM_BIN=str(sentinel))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("npm ci failed", result.stderr)
+        self.assertEqual((self.root / "npm.log").read_text().strip(), "ci")
+        self.assertFalse((self.root / "opt").exists())
+
+    def test_linux_sandbox_uses_paseo_suid_helper_not_an_apparmor_profile(self):
+        text = (ROOT / "home/.local/bin/paseo-local-update").read_text()
+        self.assertNotIn("apparmor.d", text)
+        self.assertNotIn("apparmor_parser", text)
+        self.assertIn('sudo chmod 4755 "$app_stage/chrome-sandbox"', text)
+        guarded = text.split('if [[ "$enable_sandbox" == true ]]; then', 1)[1].split("elif", 1)[0]
+        self.assertIn("sudo chown root:root", guarded)
+        self.assertEqual(text.count("sudo "), 2)
+
+    def test_daemon_launches_avoid_flags_removed_in_paseo_0_11(self):
+        removed = ("--listen", "--port", "--relay", "--no-relay", "--no-web-ui", "--web-ui",
+                   "--foreground", "--no-mcp", "--no-inject-mcp", "--hostnames", "--allowed-hosts")
+        for relative in ("home/.local/bin/paseo-local-update", "tests/container/smoke-daemon.py"):
+            text = (ROOT / relative).read_text()
+            for flag in removed:
+                with self.subTest(file=relative, flag=flag):
+                    self.assertNotRegex(text, rf"""(?<![\w-]){flag}(?![\w-])""")
+
+    def test_old_npm_is_rejected_before_any_paseo_action(self):
+        old_npm = self.fixtures.executable(self.root / "old-npm", '''#!/bin/sh
+if [ "${1:-}" = --version ]; then echo 9.2.0; exit 0; fi
+printf '%s\\n' "$*" > "$NPM_LOG"
+''')
+        result = self.run_helper(PASEO_NPM_BIN=str(old_npm))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Paseo needs npm >= 10 (found 9.2.0", result.stderr)
+        self.assertFalse(self.target.exists())
+        self.assertFalse((self.root / "npm.log").exists())
+
+    def test_sandbox_option_is_linux_only(self):
+        result = subprocess.run([str(ROOT / "home/.local/bin/paseo-local-update"), "--sandbox"],
+                                env={**self.env, "PASEO_DESKTOP_PLATFORM": "Darwin"},
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--sandbox applies only to Linux", result.stderr)
+
     def test_desktop_updater_accepts_stable_tag_without_following_main(self):
         subprocess.run(["git", "clone", "-q", str(self.remote), str(self.target)], check=True)
         self.git(self.remote, "update-ref", "refs/heads/main", self.first)
         sentinel = self.fixtures.executable(self.root / "sentinel-npm", '''#!/bin/sh
+if [ "${1:-}" = --version ]; then echo 10.9.2; exit 0; fi
 printf '%s\\n' "$*" > "$NPM_LOG"
 exit 17
 ''')

@@ -9,7 +9,9 @@ require_command jq
 
 jq -e '
   ([.agents.providers | keys[] | select(startswith("codex-"))] | sort) ==
-    ["codex-lead", "codex-peer", "codex-supervisor"] and
+    ["codex-peer", "codex-supervisor"] and
+  ([.agents.providers | keys[] | select(startswith("claude-"))] | sort) ==
+    ["claude-lead", "claude-peer", "claude-supervisor"] and
   .daemon.mcp.injectIntoAgents == true
 ' "$HOME/.paseo/config.json" >/dev/null ||
   die "installed Paseo config does not have the exact three-role contract"
@@ -33,13 +35,16 @@ PY
 }
 
 export_one "$HOME/.config/codex-room/model-instructions.md" "$REPO_ROOT/home/.config/codex-room/model-instructions.md"
-for role in supervisor lead peer; do
+for name in supervisor.claude.json lead.claude.json lead.claude.md peer.claude.json; do
+  export_one "$HOME/.config/codex-room/overlays/$name" "$REPO_ROOT/home/.config/codex-room/overlays/$name"
+done
+for role in supervisor peer; do
   export_one "$HOME/.config/codex-room/overlays/$role.config.toml" "$REPO_ROOT/home/.config/codex-room/overlays/$role.config.toml"
 done
 for name in WORKSPACE_PROTOCOL.md; do
   export_one "$HOME/.config/codex-room/workflow/$name" "$REPO_ROOT/home/.config/codex-room/workflow/$name"
 done
-for name in codex-room codex-room-sync paseo-local-update; do
+for name in codex-room codex-room-sync claude-room claude-room-sync paseo-local-update; do
   export_one "$HOME/.local/bin/$name" "$REPO_ROOT/home/.local/bin/$name"
 done
 export_one "$HOME/.paseo/config.json" "$REPO_ROOT/home/.paseo/config.json.template"

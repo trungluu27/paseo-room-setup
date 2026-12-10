@@ -4,8 +4,11 @@
 The authoritative source is [`paseo/source.toml`](../paseo/source.toml):
 
 - Official repository: `https://github.com/getpaseo/paseo.git`.
-- Stable release: [`v0.8.0`](https://github.com/getpaseo/paseo/releases/tag/v0.8.0), published 2026-09-10, not a draft or prerelease.
-- Commit: `b8e24677e12b226c7c38c1c3a40649daa9f1152f`.
+- Stable release: [`v0.11.4`](https://github.com/getpaseo/paseo/releases/tag/v0.11.4), tagged 2026-10-15, not a draft or prerelease.
+- Commit: `dc5b02f7d7c120baea380d76def8b968020d8823` (annotated tag object `f55bfd50c2dabc3c03116f14e4518f6132e737fd`).
+- Previous pins: `v0.11.2` / `75953250959979b8f088bbca8dbd6ee61d0151b1`, and before that
+  `v0.8.0` / `b8e24677e12b226c7c38c1c3a40649daa9f1152f`. The evidence section below
+  records the v0.8.0 acceptance; the v0.11.2 and v0.11.4 upgrade notes follow it.
 - Checkout: `~/projects/supervisors/paseo`, local branch `main`, only remote `origin`.
 
 ## Release selection
@@ -102,3 +105,52 @@ if the daemon receives one through other settings.
 
 Only Room setup source files were updated. The operator's Paseo checkout, remotes,
 installed config, running daemon, and Desktop app were not changed in this review.
+
+## Upgrade to v0.11.2 (2026-10-15)
+
+Reasons, from the upstream changelog between v0.8.0 and v0.11.2:
+
+- v0.10.0 fixed agents on a custom Claude provider with its own
+  `CLAUDE_CONFIG_DIR` opening with an empty chat after a daemon restart, which is
+  exactly how `claude-lead` runs.
+- v0.10.1 fixed rewinding a Codex chat dropping its custom provider and Paseo
+  tools, and the `/` menu of a custom Codex provider with its own `CODEX_HOME`.
+- v0.11.0 fixed Codex rewind on Codex 0.156+, reports context usage per custom
+  `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, and adds `claude-opus-5-5` to the Claude
+  model manifest.
+
+Interface checks against the v0.11.2 source:
+
+- `ProviderOverrideSchema` still accepts `extends`, `label`, `command`, `env`,
+  `models`, `disallowedTools`, and `paseoTools`. `params` is renamed to `options`
+  (`params` is accepted until 2027-03-30); the template now uses `options`, and
+  Codex `options` still accept `sandbox_mode` and `approval_policy`.
+- A replaced Claude `command` is still the Claude Code executable, and SDK
+  arguments are appended after it, so `claude-room lead <flags>` is unchanged.
+- The builtin provider set is unchanged (`claude`, `codex`, `copilot`,
+  `opencode`, `pi`, `omp`), but two builtin plugins now register providers:
+  `muse` and `antigravity`. A missing policy still means Paseo tools are enabled,
+  so the template gives both an explicit `paseoTools.enabled = false`. Overrides
+  without `extends` for an unregistered plugin provider are ignored.
+- `build:server:clean`, `packages/cli/bin/paseo`,
+  `packages/server/dist/scripts/supervisor-entrypoint.js`, and the Linux
+  electron-builder target are unchanged.
+
+## Upgrade to v0.11.4 (2026-11-19)
+
+Reason: Paseo plugins such as `browser-prompt` require a daemon `>=0.11.4`
+(`plugin.source.install.request` fails on 0.11.2). v0.11.4 is the smallest
+stable release that satisfies this; newer lines (0.12+) were not adopted here.
+
+Changes between v0.11.2 and v0.11.4 (upstream changelog):
+
+- v0.11.3 adds Hoplite as an opt-in ACP provider, registered by the new builtin
+  plugin `hoplite-provider`. Like `muse` and `antigravity`, the template gives it an
+  explicit `paseoTools.enabled = false`, and `scripts/lib/paseo-tools.jq` requires it.
+- v0.11.3 stops offering Remove for plugin providers; v0.11.4 scopes
+  project-dependent model discovery to workspaces.
+- Lockfile/package changes are version bumps only; build entrypoints are unchanged.
+
+`./install --apply` renders `~/.paseo/config.json` from the template but keeps the
+daemon-owned `plugins` and `pluginsEnabled` keys from the installed file, so
+plugins installed through Paseo (for example `browser-prompt`) survive a reinstall.

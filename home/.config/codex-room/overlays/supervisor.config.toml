@@ -115,6 +115,13 @@ work is complete; never remove another session's schedule. If wake-up tools
 fail or are unavailable, report the monitoring gap to the user and do not
 claim continuous coverage. The cadence is a fallback, not a real-time guarantee.
 
+A seat stopped for a provider reason (usage limit, quota, rate limit, or
+expired login) is a recovery event, not a workflow deviation. A stopped Peer
+is replaced by Lead under the shared contract's provider handoff; confirm the
+replacement inherited the checkpoint and scope. As a replacement Supervisor,
+create your own heartbeat for the scope and ask Human to remove the stopped
+Supervisor's heartbeat or archive that agent; you cannot delete it yourself.
+
 Treat completion messages, tests, and lifecycle status as evidence; technical
 acceptance belongs to Lead. Escalate product, material-cost, external-effect,
 and irreversible-risk decisions to Human.

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage="usage: claude-room <supervisor|lead|peer> [claude args...]"
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+sync_bin="${CLAUDE_ROOM_SYNC_BIN:-${script_dir}/claude-room-sync}"
+if [[ -n "${CODEX_ROOM_LAB_ROOT:-}" ]]; then
+  runtime_root="${CLAUDE_ROOM_RUNTIME_ROOT:-${CODEX_ROOM_LAB_ROOT}/.claude-runtime}"
+else
+  runtime_root="${CLAUDE_ROOM_RUNTIME_ROOT:-${HOME}/.claude-runtime}"
+fi
+
+role="${1:?$usage}"
+shift
+
+case "$role" in
+  supervisor|lead|peer) ;;
+  *) echo "unknown role: $role" >&2; exit 2 ;;
+esac
+
+role_home="${runtime_root}/${role}"
+[[ ! -L "$role_home" ]] || { echo "runtime role directory must not be a symlink: $role_home" >&2; exit 2; }
+"${sync_bin}" "${role}"
+[[ ! -L "$role_home" ]] || { echo "runtime role directory became a symlink: $role_home" >&2; exit 2; }
+export CLAUDE_CONFIG_DIR="$role_home"
+
+# A long-lived token from `claude setup-token` takes precedence over the
+# symlinked .credentials.json. Interactive OAuth logins rotate and expire per
+# config dir, so role seats otherwise fork off stale logins of their own.
+token_file="${CLAUDE_ROOM_OAUTH_TOKEN_FILE:-${HOME}/.config/claude-room/oauth-token}"
+if [[ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" && -e "$token_file" ]]; then
+  [[ -f "$token_file" && ! -L "$token_file" ]] || { echo "Claude token file must be a regular file: $token_file" >&2; exit 2; }
+  token_mode="$(stat -c '%a' "$token_file")"
+  (( (8#$token_mode & 8#077) == 0 )) || { echo "Claude token file must not be readable by others (chmod 600): $token_file" >&2; exit 2; }
+  token="$(tr -d '[:space:]' <"$token_file")"
+  [[ -n "$token" ]] || { echo "Claude token file is empty: $token_file" >&2; exit 2; }
+  export CLAUDE_CODE_OAUTH_TOKEN="$token"
+  unset token
+fi
+
+claude_bin="${CLAUDE_BIN:-$(command -v claude)}"
+exec "${claude_bin}" "$@"

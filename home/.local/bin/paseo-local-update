@@ -1,91 +1,205 @@
-#!/usr/bin/env zsh
+#!/usr/bin/env bash
 set -euo pipefail
 
 PASEO_REPO_DIR="${PASEO_REPO_DIR:-@@HOME@@/projects/supervisors/paseo}"
 PASEO_HOME_DIR="${PASEO_HOME_DIR:-@@HOME@@/.paseo}"
 PASEO_SOURCE_URL="${PASEO_SOURCE_URL:-https://github.com/getpaseo/paseo.git}"
-PASEO_RELEASE_TAG="${PASEO_RELEASE_TAG:-v0.8.0}"
+PASEO_RELEASE_TAG="${PASEO_RELEASE_TAG:-v0.11.4}"
 PASEO_BRANCH="${PASEO_BRANCH:-main}"
-PASEO_VERIFIED_COMMIT="${PASEO_VERIFIED_COMMIT:-b8e24677e12b226c7c38c1c3a40649daa9f1152f}"
+PASEO_VERIFIED_COMMIT="${PASEO_VERIFIED_COMMIT:-dc5b02f7d7c120baea380d76def8b968020d8823}"
 NPM_BIN="${PASEO_NPM_BIN:-npm}"
-INSTALLED_APP="${PASEO_INSTALLED_APP:-/Applications/Paseo.app}"
-
-if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-  print "Usage: paseo-local-update"
-  print "Validate the immutable pin, build, sign, and install Paseo Desktop."
-  exit 0
+PLATFORM="${PASEO_DESKTOP_PLATFORM:-$(uname -s)}"
+if [[ "$PLATFORM" == Linux ]]; then
+  INSTALLED_APP="${PASEO_INSTALLED_APP:-@@HOME@@/.local/opt/paseo-desktop}"
+else
+  INSTALLED_APP="${PASEO_INSTALLED_APP:-/Applications/Paseo.app}"
 fi
-[[ "$#" -eq 0 ]] || { print -u2 "Unknown argument: $1"; exit 2; }
+DESKTOP_ENTRY="${PASEO_DESKTOP_ENTRY:-@@HOME@@/.local/share/applications/paseo-desktop.desktop}"
+APPARMOR_RESTRICT="${PASEO_APPARMOR_RESTRICT_FILE:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
 
-[[ -d "$PASEO_REPO_DIR/.git" ]] || { print -u2 "Missing Paseo checkout: $PASEO_REPO_DIR"; exit 1; }
+fail() { echo "$*" >&2; exit 1; }
+
+enable_sandbox=false
+case "${1:-}" in
+  --help|-h)
+    echo "Usage: paseo-local-update [--sandbox]"
+    echo "Validate the immutable pin, build, and install Paseo Desktop."
+    echo "  macOS: ad-hoc signs and replaces $INSTALLED_APP."
+    echo "  Linux: installs the unpacked build into $INSTALLED_APP."
+    echo "  --sandbox   (Linux) make chrome-sandbox a root-owned SUID helper (sudo) so"
+    echo "              Chromium keeps its sandbox when AppArmor blocks user namespaces."
+    exit 0
+    ;;
+  --sandbox)
+    [[ "$PLATFORM" == Linux ]] || fail "--sandbox applies only to Linux"
+    enable_sandbox=true
+    shift
+    ;;
+esac
+[[ "$#" -eq 0 ]] || fail "Unknown argument: $1"
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+case "$PLATFORM" in
+  Darwin)
+    case "$(uname -m)" in
+      arm64) arch_flag=--arm64; build_app="$PASEO_REPO_DIR/packages/desktop/release/mac-arm64/Paseo.app" ;;
+      x86_64) arch_flag=--x64; build_app="$PASEO_REPO_DIR/packages/desktop/release/mac/Paseo.app" ;;
+      *) fail "Unsupported architecture" ;;
+    esac
+    ;;
+  Linux)
+    case "$(uname -m)" in
+      x86_64) arch_flag=--x64; build_app="$PASEO_REPO_DIR/packages/desktop/release/linux-unpacked" ;;
+      aarch64|arm64) arch_flag=--arm64; build_app="$PASEO_REPO_DIR/packages/desktop/release/linux-arm64-unpacked" ;;
+      *) fail "Unsupported architecture" ;;
+    esac
+    # Ubuntu 23.10+ blocks unprivileged user namespaces. Paseo's own Linux
+    # launcher (Paseo -> Paseo.bin) then uses a root-owned SUID chrome-sandbox
+    # when one exists and otherwise starts Chromium with --no-sandbox.
+    userns_restricted=false
+    if [[ -r "$APPARMOR_RESTRICT" && "$(cat "$APPARMOR_RESTRICT")" == 1 ]]; then
+      userns_restricted=true
+    fi
+    ;;
+  *) fail "Unsupported platform: $PLATFORM" ;;
+esac
+
+npm_version=$("$NPM_BIN" --version 2>/dev/null || true)
+[[ "${npm_version%%.*}" =~ ^[0-9]+$ && "${npm_version%%.*}" -ge 10 ]] || \
+  fail "Paseo needs npm >= 10 (found ${npm_version:-unknown}); upgrade npm, e.g. npm i -g npm@10"
+[[ -d "$PASEO_REPO_DIR/.git" ]] || fail "Missing Paseo checkout: $PASEO_REPO_DIR"
 cd "$PASEO_REPO_DIR"
-[[ "$(git branch --show-current)" == "$PASEO_BRANCH" ]] || { print -u2 "Paseo must be on $PASEO_BRANCH (not detached)."; exit 1; }
-[[ -z "$(git status --porcelain --untracked-files=no)" ]] || { print -u2 "Paseo tracked files or index are dirty."; exit 1; }
-[[ "$(git remote get-url origin 2>/dev/null || true)" == "$PASEO_SOURCE_URL" ]] || { print -u2 "Expected origin -> $PASEO_SOURCE_URL"; exit 1; }
-[[ "$(git config --get branch.$PASEO_BRANCH.remote 2>/dev/null || true)" == origin ]] || { print -u2 "Expected $PASEO_BRANCH to track origin."; exit 1; }
-[[ "$(git config --get branch.$PASEO_BRANCH.merge 2>/dev/null || true)" == "refs/heads/$PASEO_BRANCH" ]] || { print -u2 "Unexpected tracking merge ref."; exit 1; }
-[[ "$(git remote | LC_ALL=C sort | tr '\n' ' ')" == "origin " ]] || { print -u2 "Unexpected additional or missing Paseo remotes."; exit 1; }
-[[ -z "$(git config --get core.hooksPath 2>/dev/null || true)" ]] || { print -u2 "Custom core.hooksPath is not safe for Paseo prepare."; exit 1; }
-[[ "$PASEO_RELEASE_TAG" =~ '^v[0-9]+\.[0-9]+\.[0-9]+$' ]] || { print -u2 "Paseo requires a stable release tag"; exit 1; }
+[[ "$(git branch --show-current)" == "$PASEO_BRANCH" ]] || fail "Paseo must be on $PASEO_BRANCH (not detached)."
+[[ -z "$(git status --porcelain --untracked-files=no)" ]] || fail "Paseo tracked files or index are dirty."
+[[ "$(git remote get-url origin 2>/dev/null || true)" == "$PASEO_SOURCE_URL" ]] || fail "Expected origin -> $PASEO_SOURCE_URL"
+[[ "$(git config --get "branch.$PASEO_BRANCH.remote" 2>/dev/null || true)" == origin ]] || fail "Expected $PASEO_BRANCH to track origin."
+[[ "$(git config --get "branch.$PASEO_BRANCH.merge" 2>/dev/null || true)" == "refs/heads/$PASEO_BRANCH" ]] || fail "Unexpected tracking merge ref."
+[[ "$(git remote | LC_ALL=C sort | tr '\n' ' ')" == "origin " ]] || fail "Unexpected additional or missing Paseo remotes."
+[[ -z "$(git config --get core.hooksPath 2>/dev/null || true)" ]] || fail "Custom core.hooksPath is not safe for Paseo prepare."
+stable_tag='^v[0-9]+\.[0-9]+\.[0-9]+$'
+[[ "$PASEO_RELEASE_TAG" =~ $stable_tag ]] || fail "Paseo requires a stable release tag"
 remote_refs=$(git ls-remote "$PASEO_SOURCE_URL" "refs/tags/$PASEO_RELEASE_TAG" "refs/tags/$PASEO_RELEASE_TAG^{}")
 remote_head=$(printf '%s\n' "$remote_refs" | awk '{if ($2 ~ /\^\{\}$/) peeled=$1; else tag=$1} END {print peeled ? peeled : tag}')
-[[ "$remote_head" == "$PASEO_VERIFIED_COMMIT" ]] || { print -u2 "Release tag does not match audited commit $PASEO_VERIFIED_COMMIT"; exit 1; }
+[[ "$remote_head" == "$PASEO_VERIFIED_COMMIT" ]] || fail "Release tag does not match audited commit $PASEO_VERIFIED_COMMIT"
 for hook in .git/hooks/*; do
   [[ -f "$hook" && "$hook" != *.sample ]] || continue
-  grep -Eqi lefthook "$hook" || { print -u2 "Custom hook would be overwritten: $hook"; exit 1; }
+  grep -Eqi lefthook "$hook" || fail "Custom hook would be overwritten: $hook"
 done
-[[ -f package-lock.json ]] || { print -u2 "package-lock.json is missing"; exit 1; }
+[[ -f package-lock.json ]] || fail "package-lock.json is missing"
 
 git fetch --quiet --no-tags "$PASEO_SOURCE_URL" "refs/tags/$PASEO_RELEASE_TAG"
-[[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$PASEO_VERIFIED_COMMIT" ]] || { print -u2 "Fetched release tag changed"; exit 1; }
+[[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$PASEO_VERIFIED_COMMIT" ]] || fail "Fetched release tag changed"
 old_commit=$(git rev-parse HEAD)
 if [[ "$old_commit" != "$PASEO_VERIFIED_COMMIT" ]]; then
-  git merge-base --is-ancestor "$old_commit" "$PASEO_VERIFIED_COMMIT" || { print -u2 "Checkout is ahead or divergent from audited commit."; exit 1; }
+  git merge-base --is-ancestor "$old_commit" "$PASEO_VERIFIED_COMMIT" || fail "Checkout is ahead or divergent from audited commit."
   git update-ref "refs/heads/$PASEO_BRANCH" "$PASEO_VERIFIED_COMMIT" "$old_commit"
   if ! git restore --source="$PASEO_VERIFIED_COMMIT" --staged --worktree -- .; then
     git update-ref "refs/heads/$PASEO_BRANCH" "$old_commit" "$PASEO_VERIFIED_COMMIT"
     git restore --source="$old_commit" --staged --worktree -- .
-    print -u2 "Could not materialize audited fast-forward; restored prior commit."
-    exit 1
+    fail "Could not materialize audited fast-forward; restored prior commit."
   fi
 fi
 
-lock_before=$(shasum -a 256 package-lock.json | awk '{print $1}')
+lock_before=$(sha256_of package-lock.json)
 lock_backup=$(mktemp "${TMPDIR:-/tmp}/paseo-lock.XXXXXX")
 cp -p package-lock.json "$lock_backup"
-if ! "$NPM_BIN" ci; then cp -p "$lock_backup" package-lock.json; rm -f "$lock_backup"; print -u2 "npm ci failed"; exit 1; fi
-if [[ "$lock_before" != "$(shasum -a 256 package-lock.json | awk '{print $1}')" ]]; then
+if ! "$NPM_BIN" ci; then cp -p "$lock_backup" package-lock.json; rm -f "$lock_backup"; fail "npm ci failed"; fi
+if [[ "$lock_before" != "$(sha256_of package-lock.json)" ]]; then
   cp -p "$lock_backup" package-lock.json
   rm -f "$lock_backup"
-  print -u2 "npm ci changed package-lock.json (restored original)"
-  exit 1
+  fail "npm ci changed package-lock.json (restored original)"
 fi
 rm -f "$lock_backup"
 
-case "$(uname -m)" in
-  arm64) arch_flag=--arm64; build_app="$PASEO_REPO_DIR/packages/desktop/release/mac-arm64/Paseo.app" ;;
-  x86_64) arch_flag=--x64; build_app="$PASEO_REPO_DIR/packages/desktop/release/mac/Paseo.app" ;;
-  *) print -u2 "Unsupported architecture"; exit 1 ;;
-esac
-print "Building audited Paseo $PASEO_VERIFIED_COMMIT"
-CSC_IDENTITY_AUTO_DISCOVERY=false "$NPM_BIN" run build:desktop -- --publish never --mac "$arch_flag" --dir
-[[ -d "$build_app" ]] || { print -u2 "Desktop build not found: $build_app"; exit 1; }
-codesign --force --deep --sign - "$build_app"
-codesign --verify --deep --strict "$build_app"
+echo "Building audited Paseo $PASEO_VERIFIED_COMMIT"
+if [[ "$PLATFORM" == Darwin ]]; then
+  CSC_IDENTITY_AUTO_DISCOVERY=false "$NPM_BIN" run build:desktop -- --publish never --mac "$arch_flag" --dir
+  [[ -d "$build_app" ]] || fail "Desktop build not found: $build_app"
+  codesign --force --deep --sign - "$build_app"
+  codesign --verify --deep --strict "$build_app"
 
-osascript -e 'tell application id "sh.paseo.desktop" to quit' 2>/dev/null || true
+  osascript -e 'tell application id "sh.paseo.desktop" to quit' 2>/dev/null || true
+  for _ in {1..40}; do
+    pgrep -f '/Applications/Paseo.app/Contents/MacOS/Paseo' >/dev/null || break
+    sleep 0.25
+  done
+  "$PASEO_REPO_DIR/packages/cli/bin/paseo" daemon stop --home "$PASEO_HOME_DIR" >/dev/null 2>&1 || true
+  if [[ -d "$INSTALLED_APP" ]]; then
+    backup_app="${INSTALLED_APP%.app}.previous-$(date +%Y%m%d-%H%M%S).app"
+    mv "$INSTALLED_APP" "$backup_app"
+    echo "Backup: $backup_app"
+  fi
+  ditto "$build_app" "$INSTALLED_APP"
+  ln -sfn "$PASEO_REPO_DIR/packages/cli/bin/paseo" @@HOME@@/.local/bin/paseo
+  "$PASEO_REPO_DIR/packages/cli/bin/paseo" daemon start --home "$PASEO_HOME_DIR"
+  open "$INSTALLED_APP"
+  echo "Local Paseo update complete at audited commit $PASEO_VERIFIED_COMMIT."
+  exit 0
+fi
+
+# Linux: an unpacked directory build avoids the AppImage FUSE 2 runtime, which
+# current Ubuntu releases no longer install by default.
+CSC_IDENTITY_AUTO_DISCOVERY=false "$NPM_BIN" run build:desktop -- --publish never --linux dir "$arch_flag"
+[[ -x "$build_app/Paseo" ]] || fail "Desktop build not found: $build_app/Paseo"
+
+pkill -TERM -f "^$INSTALLED_APP/Paseo" 2>/dev/null || true
 for _ in {1..40}; do
-  pgrep -f '/Applications/Paseo.app/Contents/MacOS/Paseo' >/dev/null || break
+  pgrep -f "^$INSTALLED_APP/Paseo" >/dev/null || break
   sleep 0.25
 done
 "$PASEO_REPO_DIR/packages/cli/bin/paseo" daemon stop --home "$PASEO_HOME_DIR" >/dev/null 2>&1 || true
-if [[ -d "$INSTALLED_APP" ]]; then
-  backup_app="${INSTALLED_APP%.app}.previous-$(date +%Y%m%d-%H%M%S).app"
-  mv "$INSTALLED_APP" "$backup_app"
-  print "Backup: $backup_app"
+
+mkdir -p "$(dirname "$INSTALLED_APP")"
+app_stage=$(mktemp -d "$(dirname "$INSTALLED_APP")/.paseo-desktop-stage.XXXXXX")
+cp -a "$build_app/." "$app_stage/"
+cp "$PASEO_REPO_DIR/packages/desktop/assets/icon.png" "$app_stage/paseo.png"
+chmod 0755 "$app_stage"
+if [[ "$enable_sandbox" == true ]]; then
+  echo "Making $INSTALLED_APP/chrome-sandbox a root-owned SUID helper (sudo)"
+  sudo chown root:root "$app_stage/chrome-sandbox"
+  sudo chmod 4755 "$app_stage/chrome-sandbox"
+elif [[ "$userns_restricted" == true ]]; then
+  echo "NOTE: AppArmor blocks user namespaces; Paseo Desktop will start with --no-sandbox."
+  echo "      Rerun with --sandbox (sudo) to keep the Chromium sandbox."
 fi
-ditto "$build_app" "$INSTALLED_APP"
+if [[ -d "$INSTALLED_APP" ]]; then
+  backup_app="${INSTALLED_APP}.previous-$(date +%Y%m%d-%H%M%S)"
+  mv "$INSTALLED_APP" "$backup_app"
+  echo "Backup: $backup_app"
+fi
+mv "$app_stage" "$INSTALLED_APP"
+
+mkdir -p "$(dirname "$DESKTOP_ENTRY")"
+cat >"$DESKTOP_ENTRY" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Paseo
+Comment=Paseo Desktop (local audited build $PASEO_RELEASE_TAG)
+Exec="$INSTALLED_APP/Paseo" %U
+Icon=$INSTALLED_APP/paseo.png
+Terminal=false
+Categories=Development;
+MimeType=x-scheme-handler/paseo;
+StartupWMClass=Paseo
+EOF
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$(dirname "$DESKTOP_ENTRY")" >/dev/null 2>&1 || true
+fi
+if command -v xdg-mime >/dev/null 2>&1; then
+  xdg-mime default "$(basename "$DESKTOP_ENTRY")" x-scheme-handler/paseo >/dev/null 2>&1 || true
+fi
+
 ln -sfn "$PASEO_REPO_DIR/packages/cli/bin/paseo" @@HOME@@/.local/bin/paseo
-"$PASEO_REPO_DIR/packages/cli/bin/paseo" daemon start --home "$PASEO_HOME_DIR" --listen 127.0.0.1:6767 --relay
-open "$INSTALLED_APP"
-print "Local Paseo update complete at audited commit $PASEO_VERIFIED_COMMIT."
+"$PASEO_REPO_DIR/packages/cli/bin/paseo" daemon start --home "$PASEO_HOME_DIR"
+if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+  nohup "$INSTALLED_APP/Paseo" >/dev/null 2>&1 &
+  disown
+fi
+echo "Local Paseo update complete at audited commit $PASEO_VERIFIED_COMMIT."

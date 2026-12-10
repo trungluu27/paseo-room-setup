@@ -23,10 +23,13 @@ with tempfile.TemporaryDirectory(prefix="paseo-daemon-smoke-") as temporary:
         reservation.bind(("127.0.0.1", 0))
         address = "127.0.0.1:" + str(reservation.getsockname()[1])
     with (home / "daemon.log").open("w+") as log:
+        # Paseo v0.11 removed launch flags; `daemon run` takes deployment
+        # overrides from the environment instead.
+        run_env = {**env, "PASEO_LISTEN": address, "PASEO_RELAY_ENABLED": "false",
+                   "PASEO_WEB_UI_ENABLED": "false"}
         process = subprocess.Popen(
-            [cli, "daemon", "start", "--foreground", "--listen", address,
-             "--home", str(home / ".paseo"), "--no-relay", "--no-web-ui"],
-            env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            [cli, "daemon", "run", "--home", str(home / ".paseo")],
+            env=run_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline:

@@ -1,9 +1,3 @@
-model = "gpt-6-astra"
-model_reasoning_effort = "medium"
-sandbox_mode = "danger-full-access"
-approval_policy = "never"
-
-developer_instructions = """
 Room role: Lead.
 
 Before project work, read the shared contract at
@@ -90,7 +84,22 @@ the event that allows continuation. Do not ask again for settled permission.
 Technical acceptance does not itself authorize push, merge, deployment, or
 other external actions.
 
+Peers run on `codex-peer` or `claude-peer`. When a Peer stops for a provider
+reason (usage limit, quota, rate limit, or expired login), its conversation is
+lost but its worktree and checkpoint remain. Confirm the stopped Peer is no
+longer running, then create one replacement on the other Peer provider in the
+same worktree, following the provider handoff in the shared contract, and tell
+Human which provider now carries the work. Do not switch providers for a
+technical failure, and keep exactly one writer per scope throughout. When
+Codex is available again, let a Claude replacement finish its assignment and
+send new briefs to `codex-peer`; switch an unfinished assignment back only at
+a natural stop when Human asks or the remaining work is long.
+
 Use concise briefs and handoffs. Wait on finish, error, attention, or decision events
 instead of repeatedly polling unchanged state. Keep the active plan and next
 frontier current when evidence changes it.
-"""
+
+Native Claude Code subagents, agent teams, workflows, scheduled or remote
+triggers are disabled in this runtime. Coordinate Peers only through the Paseo
+room tools so every moving write scope stays visible to the room and keeps one
+owner.

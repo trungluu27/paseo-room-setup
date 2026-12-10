@@ -29,6 +29,27 @@ else
   warnings=$((warnings + 1))
 fi
 
+# Paseo Desktop's daemon inherits the GUI session PATH, which may resolve a
+# different copy than this shell. Every copy on PATH must be the same version.
+for command_name in codex claude; do
+  versions=""
+  seen_paths=""
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    resolved=$(readlink -f "$candidate" 2>/dev/null || printf '%s' "$candidate")
+    case " $seen_paths " in *" $resolved "*) continue ;; esac
+    seen_paths="$seen_paths $resolved"
+    version=$("$candidate" --version 2>/dev/null | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+    versions="${versions}${candidate}=${version:-unknown} "
+  done < <(type -ap "$command_name" 2>/dev/null)
+  distinct=$(printf '%s' "$versions" | tr ' ' '\n' | sed -n 's/.*=//p' | sort -u | wc -l | tr -d ' ')
+  if [[ "${distinct:-0}" -gt 1 ]]; then
+    log "WARN  $command_name copies differ on PATH: $versions"
+    log "      a GUI-started Paseo daemon may run an older copy; remove the stale one"
+    warnings=$((warnings + 1))
+  fi
+done
+
 if [[ -d "$HOME/.codex" ]]; then
   log "OK    Codex home   $HOME/.codex"
 else
@@ -44,6 +65,36 @@ for resource in config.toml auth.json AGENTS.md hooks.json skills plugins; do
     warnings=$((warnings + 1))
   fi
 done
+
+if command -v claude >/dev/null 2>&1; then
+  log "OK    Claude Code  $(claude --version 2>/dev/null | head -n 1) (Lead, Claude Supervisor and Peer)"
+else
+  log "FAIL  Claude Code  claude is missing; the Lead cannot start"
+  failures=$((failures + 1))
+fi
+claude_token_file="${CLAUDE_ROOM_OAUTH_TOKEN_FILE:-$HOME/.config/claude-room/oauth-token}"
+if [[ -f "$claude_token_file" && ! -L "$claude_token_file" ]]; then
+  if (( (8#$(stat -c '%a' "$claude_token_file") & 8#077) == 0 )); then
+    log "OK    Claude auth  long-lived token $claude_token_file"
+  else
+    log "FAIL  Claude auth  $claude_token_file is readable by others (run: chmod 600 $claude_token_file)"
+    failures=$((failures + 1))
+  fi
+elif [[ -e "$HOME/.claude/.credentials.json" ]]; then
+  log "OK    shared       ~/.claude/.credentials.json"
+  log "INFO  Claude auth  role seats may fork and expire this login; prefer: claude setup-token, saved to $claude_token_file (chmod 600)"
+else
+  log "WARN  shared       ~/.claude/.credentials.json is missing; log in once with: claude-room lead"
+  warnings=$((warnings + 1))
+fi
+
+npm_version=$(npm --version 2>/dev/null || true)
+if [[ "${npm_version%%.*}" =~ ^[0-9]+$ && "${npm_version%%.*}" -ge 10 ]]; then
+  log "OK    npm          $npm_version"
+else
+  log "FAIL  npm          Paseo needs npm >= 10; found ${npm_version:-unknown} (run: npm install -g npm@10)"
+  failures=$((failures + 1))
+fi
 
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) log "OK    PATH         ~/.local/bin" ;;

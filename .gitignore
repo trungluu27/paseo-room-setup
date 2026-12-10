@@ -26,3 +26,6 @@ home/.paseo/*.pid
 runtime/snapshots/*/
 !runtime/snapshots/.gitkeep
 
+
+# Claude Room long-lived OAuth token
+home/.config/claude-room/

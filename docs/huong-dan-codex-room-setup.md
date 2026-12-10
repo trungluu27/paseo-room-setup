@@ -1,6 +1,8 @@
 # Hướng dẫn `codex-room-setup`
 
-Tài liệu này giải thích cách bộ setup tạo một phòng Codex gồm ba vai trò và
+Tài liệu này giải thích cách bộ setup tạo một phòng ba vai trò (Lead chạy
+Claude Code; Supervisor và Peer mỗi vai trò có hai chỗ ngồi: một trên Codex,
+một trên Claude Code, dùng chung một bộ chỉ dẫn) và
 cách các vai trò phối hợp để hoàn thành một outcome kỹ thuật.
 
 ## Bức tranh tổng thể
@@ -13,8 +15,41 @@ Paseo provider
     -> Codex với CODEX_HOME riêng
 ```
 
-Ba provider là `codex-supervisor`, `codex-lead`, và `codex-peer`. Supervisor và
-Lead nhận Paseo MCP; Peer không nhận MCP điều phối.
+Các chỗ ngồi Claude đi theo luồng tương tự trên Claude Code:
+
+```text
+Paseo provider claude-supervisor / claude-lead / claude-peer
+    -> ~/.local/bin/claude-room <role>
+    -> claude-room-sync <role>
+    -> ~/.claude-runtime/<role>/{settings.json,CLAUDE.md}
+    -> Claude Code với CLAUDE_CONFIG_DIR riêng
+```
+
+Đăng nhập Claude cho các chỗ ngồi: login tương tác gắn với từng config dir, nên
+khi một role tự làm mới token nó giữ bản riêng rồi tự hết hạn ("this login
+reached its time limit"). Nên dùng một token dài hạn chung: chạy
+`claude setup-token`, lưu token vào `~/.config/claude-room/oauth-token` (quyền
+`600`), rồi xóa `~/.claude-runtime/*/.credentials.json`. `claude-room` sẽ export
+token đó thành `CLAUDE_CODE_OAUTH_TOKEN` cho mọi role (biến môi trường có sẵn
+được ưu tiên; đổi đường dẫn bằng `CLAUDE_ROOM_OAUTH_TOKEN_FILE`). Chi tiết ở
+mục "Claude seat login" trong README.
+
+Có năm provider:
+
+| Vai trò | Provider | Model mặc định |
+| --- | --- | --- |
+| Supervisor | `codex-supervisor` | `gpt-6.1-sol` / medium |
+| Supervisor | `claude-supervisor` | `claude-opus-5-5` / medium |
+| Lead | `claude-lead` | `claude-opus-5-5` / high |
+| Peer | `codex-peer` | `gpt-6.1-sol` / medium |
+| Peer | `claude-peer` | `claude-sonnet-5-5` / medium (chọn được Opus 5.5 / high) |
+
+Supervisor và Lead nhận Paseo MCP; Peer (cả hai bản) không nhận MCP điều phối.
+Chỉ dẫn của Claude Supervisor/Peer được lấy từ `developer_instructions` trong
+overlay Codex tương ứng, nên hai bản của cùng một vai trò không lệch nhau. Mọi runtime Claude chặn
+subagent native của Claude Code (`Agent`, `Task`, `Workflow`, agent teams,
+trigger định kỳ/từ xa) để mọi phân công đi qua Paseo. Claude Code dùng hằng
+ngày vẫn đọc `~/.claude` như cũ, không bị ảnh hưởng.
 
 ## Ranh giới trách nhiệm
 
@@ -59,6 +94,39 @@ ghi đè notebook riêng, session, runtime directory, hoặc byte thuộc `~/.co
 của operator. Những file cũ còn tồn tại được giữ nguyên nhưng không phải là
 dependency của runtime mới.
 
+## Khi Codex hết quota: chuyển sang Claude
+
+Một agent Codex dừng vì lý do provider (hết usage limit, quota, rate limit,
+hoặc login hết hạn) thì không mang được hội thoại sang Claude, vì hai bên khác
+định dạng thread. Thứ còn lại là những gì đã ghi ra đĩa, nên quy trình chuyển
+được ghi rõ trong `WORKSPACE_PROTOCOL.md`:
+
+- Peer đang ghi giữ một checkpoint ngắn tại
+  `$(git rev-parse --git-path codex-room/progress.md)`, tức là nằm trong thư
+  mục Git của worktree, không bao giờ bị commit. Peer cập nhật nó sau mỗi bước
+  có ý nghĩa và trước lệnh chạy lâu.
+- Lead (luôn chạy Claude) xác nhận Peer cũ đã dừng hẳn, rồi tạo một Peer thay
+  thế trên provider còn lại (`codex-peer` ↔ `claude-peer`) trong cùng worktree,
+  kèm brief gốc, checkpoint, và ID agent cũ. Peer mới đọc `git status`, diff,
+  checkpoint, làm lại bước chưa kiểm chứng, và nhận luôn write scope. Lead báo
+  Human provider nào đang gánh việc, vì chi phí chuyển theo.
+- Khi Codex có quota trở lại: Peer Claude đang làm dở thì làm cho xong rồi trả
+  candidate; brief mới thì Lead giao lại cho `codex-peer`. Chỉ đổi một việc
+  đang dở về Codex ở điểm dừng tự nhiên (đã commit một phần, checkpoint vừa
+  cập nhật, không có lệnh đang chạy), khi Human yêu cầu hoặc phần còn lại đủ
+  dài để chi phí đáng kể, vì mỗi lần đổi đều mất phần suy luận chưa ghi.
+  Supervisor đổi lại lúc nào cũng được, nhưng phải dừng `claude-supervisor` và
+  gỡ heartbeat của nó trước để mỗi phạm vi chỉ có một Supervisor.
+- Lỗi kỹ thuật không phải lý do đổi provider: vẫn đi qua `BLOCKED` hoặc
+  `REOPEN_REQUEST`.
+- Với Supervisor: Human mở một chat `claude-supervisor` mới. Supervisor mới
+  tự tạo heartbeat; Human xóa heartbeat của Supervisor cũ hoặc archive agent
+  đó, vì heartbeat Paseo chỉ thuộc về agent đã tạo ra nó.
+
+Code đã làm còn nguyên; agent mới chỉ mất phần suy luận chưa ghi của bước đang
+dở. Việc chuyển là chủ động, không tự động, để không đọc nhầm lỗi provider và
+để Human luôn biết tài khoản nào đang trả tiền.
+
 ## Luồng một candidate
 
 Lead gửi cho Peer outcome quan sát được, dependency, write scope, invariant,
@@ -99,7 +167,9 @@ MCP là bước vận hành của operator, không được suy ra chỉ từ te
 
 ## Sửa ở đâu?
 
-- Đổi model hoặc authority của role: sửa overlay tương ứng.
+- Đổi model hoặc authority của role: sửa overlay tương ứng
+  (`<role>.config.toml` cho Codex, `<role>.claude.json` cho Claude; chỉ dẫn
+  của Claude Supervisor/Peer đi theo `<role>.config.toml`).
 - Đổi provider, command, hoặc MCP boundary: sửa
   `home/.paseo/config.json.template`.
 - Đổi cách ghép config: sửa `home/.local/bin/codex-room-sync` và test boundary

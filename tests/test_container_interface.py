@@ -33,9 +33,11 @@ class ContainerAcceptanceInterfaceTests(unittest.TestCase):
 
     def test_acceptance_script_covers_frozen_invariants(self) -> None:
         signals = (
-            "lead peer supervisor",
-            'codex-lead","codex-peer","codex-supervisor',
-            'codex-lead","codex-supervisor',
+            "peer supervisor",
+            'codex-peer","codex-supervisor',
+            'claude-lead","claude-supervisor","codex-supervisor',
+            'claude-lead","claude-peer","claude-supervisor',
+            '"$fake_home/.claude-runtime/lead"',
             "for legacy_role in review harness",
             'review/sessions/private.jsonl',
             'harness/state.sqlite',
@@ -52,13 +54,15 @@ class ContainerAcceptanceInterfaceTests(unittest.TestCase):
     def test_installed_launcher_addresses_every_retained_role(self) -> None:
         self.assertRegex(
             self.accept,
-            r'for role in supervisor lead peer; do\n  if ! "\$fake_home/\.local/bin/codex-room" "\$role"; then',
+            r'for role in supervisor peer; do\n  if ! "\$fake_home/\.local/bin/codex-room" "\$role"; then',
         )
         self.assertIn("installed launcher failed for retained role", self.accept)
         self.assertIn('printf \'%s\\n\' "$role_home"', self.accept)
         self.assertIn('mapfile -t launched_homes <"$CODEX_LAUNCH_LOG"', self.accept)
         self.assertIn('"$fake_home/.codex-runtime/supervisor"', self.accept)
-        self.assertIn('"$fake_home/.codex-runtime/lead"', self.accept)
+        self.assertIn('rejects "$fake_home/.local/bin/codex-room" lead', self.accept)
+        self.assertIn('for role in supervisor lead peer; do\n  "$fake_home/.local/bin/claude-room" "$role"', self.accept)
+        self.assertIn('"$fake_home/.claude-runtime/peer"', self.accept)
         self.assertIn('"$fake_home/.codex-runtime/peer"', self.accept)
         self.assertIn("installed launcher did not address each expected retained CODEX_HOME exactly once", self.accept)
 

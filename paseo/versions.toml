@@ -1,5 +1,5 @@
 [verified]
-paseo = "0.7.0-beta.1"
+paseo = "0.11.4"
 codex_cli = "0.150.1"
 
 # Node and npm are intentionally not pinned here. Use the versions supported

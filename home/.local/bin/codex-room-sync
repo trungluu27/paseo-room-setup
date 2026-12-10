@@ -13,7 +13,6 @@ import tempfile
 
 ROLE_FILES = {
     "supervisor": "supervisor.config.toml",
-    "lead": "lead.config.toml",
     "peer": "peer.config.toml",
 }
 OVERRIDE_KEYS = {

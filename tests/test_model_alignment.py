@@ -13,7 +13,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "scripts/lib/model-alignment.py"
-ROLES = ("supervisor", "lead", "peer")
+ROLES = ("supervisor", "peer")
+CLAUDE_ROLES = ("supervisor", "lead", "peer")
 
 
 class ModelAlignmentTests(unittest.TestCase):
@@ -24,6 +25,7 @@ class ModelAlignmentTests(unittest.TestCase):
         self.overlays = self.root / "overlays"
         self.overlays.mkdir()
         self.runtime = self.root / "runtime"
+        self.claude_runtime = self.root / "claude-runtime"
         self.config_path = self.root / "paseo.json"
         self.config = {"agents": {"providers": {}}}
         for role in ROLES:
@@ -40,6 +42,18 @@ class ModelAlignmentTests(unittest.TestCase):
             (self.overlays / f"{role}.config.toml").write_text(content)
             (self.runtime / role).mkdir(parents=True)
             (self.runtime / role / "config.toml").write_text(content)
+        # Claude seats use model IDs distinct from the Codex seat of the same
+        # role, so a check that read the wrong overlay cannot pass by accident.
+        for role in CLAUDE_ROLES:
+            model = f"claude-arbitrary-{role}" if role != "lead" else "arbitrary-lead"
+            self.config["agents"]["providers"][f"claude-{role}"] = {
+                "models": [{"id": model, "isDefault": True,
+                            "thinkingOptions": [{"id": "custom-effort", "isDefault": True}]}]
+            }
+            (self.overlays / f"{role}.claude.json").write_text(json.dumps(
+                {"model": model, "effort": "custom-effort", "settings": {}}))
+            (self.claude_runtime / role).mkdir(parents=True)
+            (self.claude_runtime / role / "settings.json").write_text(json.dumps({"model": model}))
 
     def models(self, role="peer"):
         return self.config["agents"]["providers"][f"codex-{role}"]["models"]
@@ -48,7 +62,7 @@ class ModelAlignmentTests(unittest.TestCase):
         self.config_path.write_text(json.dumps(self.config))
         args = [sys.executable, "-B", str(HELPER), str(self.config_path), str(self.overlays)]
         if runtime:
-            args += ["--runtime-root", str(self.runtime)]
+            args += ["--runtime-root", str(self.runtime), "--claude-runtime-root", str(self.claude_runtime)]
         return subprocess.run(args, capture_output=True, text=True)
 
     def assert_failure(self, result, *messages):
@@ -75,6 +89,51 @@ class ModelAlignmentTests(unittest.TestCase):
                     else:
                         entry["thinkingOptions"][0]["id"] = "wrong-effort"
                     self.assert_failure(self.run_helper(), f"{role} model alignment", f"Paseo {field}=", f"overlay {field}=")
+
+    def test_claude_seat_mismatch_for_supervisor_and_peer(self):
+        baseline = copy.deepcopy(self.config)
+        for role in ROLES:
+            with self.subTest(role=role):
+                self.config = copy.deepcopy(baseline)
+                self.config["agents"]["providers"][f"claude-{role}"]["models"][0]["id"] = "wrong-model"
+                result = self.run_helper()
+                self.assert_failure(result, f"{role} model alignment (claude-{role})", "Paseo model='wrong-model'")
+                self.assertNotIn(f"{role} model alignment (codex-{role})", result.stderr)
+        self.config = baseline
+        for role in ROLES:
+            with self.subTest(role=role, layer="runtime"):
+                settings = self.claude_runtime / role / "settings.json"
+                original = settings.read_text()
+                settings.write_text(json.dumps({"model": "stale-model"}))
+                self.assert_failure(self.run_helper(True), f"{role} model alignment (claude-{role})",
+                                    "runtime model='stale-model'")
+                settings.write_text(original)
+        del self.config["agents"]["providers"]["claude-peer"]
+        self.assert_failure(self.run_helper(), "missing or invalid Paseo provider claude-peer")
+
+    def test_claude_lead_provider_overlay_and_runtime_mismatch(self):
+        baseline = copy.deepcopy(self.config)
+        lead = lambda: self.config["agents"]["providers"]["claude-lead"]["models"][0]
+        for field in ("model", "effort"):
+            with self.subTest(field=field):
+                self.config = copy.deepcopy(baseline)
+                if field == "model":
+                    lead()["id"] = "wrong-model"
+                else:
+                    lead()["thinkingOptions"][0]["id"] = "wrong-effort"
+                self.assert_failure(self.run_helper(), "lead model alignment", "Paseo")
+        self.config = baseline
+        settings = self.claude_runtime / "lead/settings.json"
+        settings.write_text(json.dumps({"model": "stale-model"}))
+        self.assert_failure(self.run_helper(True), "lead model alignment", "runtime model='stale-model'")
+        settings.write_text("{not json")
+        self.assert_failure(self.run_helper(True), "lead model alignment", "cannot read runtime settings")
+        self.assertEqual(self.run_helper(False).returncode, 0)
+        overlay = self.overlays / "lead.claude.json"
+        overlay.write_text(json.dumps({"model": "", "effort": "custom-effort"}))
+        self.assert_failure(self.run_helper(), "lead model alignment", "nonempty string ID")
+        del self.config["agents"]["providers"]["claude-lead"]
+        self.assert_failure(self.run_helper(), "lead model alignment", "missing or invalid Paseo provider claude-lead")
 
     def test_missing_and_duplicate_defaults(self):
         baseline = copy.deepcopy(self.config)
@@ -187,16 +246,18 @@ class ModelAlignmentTests(unittest.TestCase):
         (home / ".paseo/config.json").write_text(json.dumps(self.config))
         for role in ROLES:
             shutil.copyfile(self.overlays / f"{role}.config.toml", home / f".config/codex-room/overlays/{role}.config.toml")
+        for role in CLAUDE_ROLES:
+            shutil.copyfile(self.overlays / f"{role}.claude.json", home / f".config/codex-room/overlays/{role}.claude.json")
         args = [str(repo / "scripts/verify")]
         result = subprocess.run(args, env=env, capture_output=True, text=True)
         # This minimal fixture deliberately lacks a release checkout/catalogs;
         # those independent failures must not hide the alignment check result.
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("OK    role model/effort defaults aligned (installed)", result.stdout)
-        path = self.runtime / "lead/config.toml"
+        path = self.runtime / "peer/config.toml"
         path.write_text(path.read_text().replace("custom-effort", "stale-effort"))
         result = subprocess.run(args, env=env, capture_output=True, text=True)
-        self.assert_failure(result, "lead model alignment", "runtime model_reasoning_effort='stale-effort'")
+        self.assert_failure(result, "peer model alignment", "runtime model_reasoning_effort='stale-effort'")
         self.assertIn("FAIL  role model/effort defaults aligned (installed)", result.stdout)
 
 

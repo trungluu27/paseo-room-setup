@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transactional public lifecycle for the three-role Codex Room.
+"""Transactional public lifecycle for the three-role Room (Codex + Claude Lead).
 
 The repository's older scripts remain useful as focused maintenance commands.
 This command owns the complete install boundary: it prepares every generated
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -32,7 +33,10 @@ VERIFY_SOURCE = ROOT / "scripts" / "verify"
 PASEO_SOURCE = ROOT / "scripts" / "install-paseo"
 LEGACY_SOURCE_ROOT = ROOT / "paseo" / "legacy"
 
-ROLES = ("supervisor", "lead", "peer")
+# Codex roles get a generated CODEX_HOME. Claude seats (Lead, and the Claude
+# Supervisor and Peer) regenerate their CLAUDE_CONFIG_DIR on every claude-room
+# launch, so the installer publishes only their overlays and launcher.
+ROLES = ("supervisor", "peer")
 
 # These are the artifacts that were managed by the five-role setup. A path is
 # retired only when its bytes match a known repository version. The two JSON
@@ -46,6 +50,10 @@ OBSOLETE_HASHES = {
     },
     ".config/codex-room/overlays/harness.config.toml": {
         "f963efcd545237153ac33382c12930df97afc50b08712751f442e80c6f502889",
+    },
+    # Codex Lead overlay replaced by the Claude Lead.
+    ".config/codex-room/overlays/lead.config.toml": {
+        "fa15680d61b98dacc7eebf41576b6430959b71a897f178a7c295af4534d4e8dc",
     },
     ".local/bin/codex-room-hard-cut": {
         "86efcfd46a25940353c889a938a8b901e9cd04e499a93287f7bda0696dbf041a",
@@ -69,6 +77,7 @@ OBSOLETE_TEMPLATES = {
 OBSOLETE_MODES = {
     ".config/codex-room/overlays/review.config.toml": 0o600,
     ".config/codex-room/overlays/harness.config.toml": 0o600,
+    ".config/codex-room/overlays/lead.config.toml": 0o600,
     ".config/codex-room/paseo.phase2-coexist.candidate.json": 0o600,
     ".config/codex-room/paseo.phase2-hard-cut.candidate.json": 0o600,
     ".local/bin/codex-room-hard-cut": 0o700,
@@ -80,11 +89,16 @@ OBSOLETE_MODES = {
 MANAGED_FILES = (
     (".config/codex-room/model-instructions.md", ".config/codex-room/model-instructions.md", 0o644),
     (".config/codex-room/overlays/supervisor.config.toml", ".config/codex-room/overlays/supervisor.config.toml", 0o600),
-    (".config/codex-room/overlays/lead.config.toml", ".config/codex-room/overlays/lead.config.toml", 0o600),
+    (".config/codex-room/overlays/supervisor.claude.json", ".config/codex-room/overlays/supervisor.claude.json", 0o600),
+    (".config/codex-room/overlays/lead.claude.json", ".config/codex-room/overlays/lead.claude.json", 0o600),
+    (".config/codex-room/overlays/lead.claude.md", ".config/codex-room/overlays/lead.claude.md", 0o600),
     (".config/codex-room/overlays/peer.config.toml", ".config/codex-room/overlays/peer.config.toml", 0o600),
+    (".config/codex-room/overlays/peer.claude.json", ".config/codex-room/overlays/peer.claude.json", 0o600),
     (".config/codex-room/workflow/WORKSPACE_PROTOCOL.md", ".config/codex-room/workflow/WORKSPACE_PROTOCOL.md", 0o644),
     (".local/bin/codex-room", ".local/bin/codex-room", 0o755),
     (".local/bin/codex-room-sync", ".local/bin/codex-room-sync", 0o755),
+    (".local/bin/claude-room", ".local/bin/claude-room", 0o755),
+    (".local/bin/claude-room-sync", ".local/bin/claude-room-sync", 0o755),
     (".local/bin/paseo-local-update", ".local/bin/paseo-local-update", 0o755),
     (".paseo/config.json.template", ".paseo/config.json", 0o600),
 )
@@ -567,7 +581,13 @@ def check_configured_path_safety(paths: dict[str, Path | str], home: Path) -> No
 
     # These roots contain credentials, active sessions, or transaction
     # snapshots. A path override never grants permission to replace one.
-    protected_defaults = [home / ".codex", canonical_runtime_root, canonical_backup_root]
+    protected_defaults = [
+        home / ".codex",
+        home / ".claude",
+        home / ".claude-runtime",
+        canonical_runtime_root,
+        canonical_backup_root,
+    ]
     protected = protected_defaults + [runtime_root, backup_root]
     managed_paths = [home / relative for _, relative, _ in MANAGED_FILES]
     managed_paths.extend(home / relative for relative in OBSOLETE_HASHES)
@@ -1015,12 +1035,38 @@ class Transaction:
                 pass
 
 
+# Paseo writes these itself when a plugin is installed or toggled; the
+# template must not erase them on every install.
+DAEMON_OWNED_PASEO_KEYS = ("plugins", "pluginsEnabled")
+
+
+def rendered_managed_bytes(source_relative: str, target_relative: str, home: Path) -> bytes:
+    content = safe_read_source(source_relative).read_bytes().replace(b"@@HOME@@", str(home).encode())
+    if target_relative != ".paseo/config.json":
+        return content
+    current = home / target_relative
+    if not current.is_file() or current.is_symlink():
+        return content
+    try:
+        existing = json.loads(current.read_text())
+    except (OSError, UnicodeDecodeError, ValueError):
+        return content
+    if not isinstance(existing, dict):
+        return content
+    kept = {key: existing[key] for key in DAEMON_OWNED_PASEO_KEYS if key in existing}
+    if not kept:
+        return content
+    config = json.loads(content)
+    config.update(kept)
+    return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode()
+
+
 def stage_home(stage: Path, home: Path) -> dict[str, Path]:
     rendered: dict[str, Path] = {}
     for source_relative, target_relative, mode in MANAGED_FILES:
-        source = safe_read_source(source_relative)
         destination = stage / "home" / target_relative
-        render_source(source, home, destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(rendered_managed_bytes(source_relative, target_relative, home))
         destination.chmod(mode)
         rendered[target_relative] = destination
     return rendered
@@ -1036,7 +1082,7 @@ def print_plan(home: Path) -> int:
     out("INSTALL   managed HOME files:")
     for source_relative, relative, mode in MANAGED_FILES:
         target = home / relative
-        expected = safe_read_source(source_relative).read_bytes().replace(b"@@HOME@@", str(home).encode())
+        expected = rendered_managed_bytes(source_relative, relative, home)
         state = (
             "unchanged"
             if target.is_file()
@@ -1048,7 +1094,8 @@ def print_plan(home: Path) -> int:
         out(f"  {state.upper():7} {target} mode={mode:04o}")
     for relative, state in obsolete_state(home):
         out(f"  {state.upper():17} {home / relative}")
-    out("GENERATE  supervisor, lead, peer into existing CODEX runtime root")
+    out("GENERATE  supervisor, peer into existing CODEX runtime root")
+    out("LAUNCH    Claude seats (supervisor, lead, peer) regenerate their CLAUDE runtime on each claude-room launch")
     out("APPLY     staged Paseo/config/runtime publication with rollback on failure")
     out("VERIFY    installed state plus live provider inventory (use --verify; read-only)")
     try:
