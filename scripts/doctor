@@ -75,17 +75,44 @@ fi
 claude_token_file="${CLAUDE_ROOM_OAUTH_TOKEN_FILE:-$HOME/.config/claude-room/oauth-token}"
 if [[ -f "$claude_token_file" && ! -L "$claude_token_file" ]]; then
   if (( (8#$(stat -c '%a' "$claude_token_file") & 8#077) == 0 )); then
-    log "OK    Claude auth  long-lived token $claude_token_file"
+    log "WARN  Claude auth  long-lived token $claude_token_file is in use: Claude seats get no claude.ai connectors (Google, AWS, ...)"
+    warnings=$((warnings + 1))
   else
     log "FAIL  Claude auth  $claude_token_file is readable by others (run: chmod 600 $claude_token_file)"
     failures=$((failures + 1))
   fi
-elif [[ -e "$HOME/.claude/.credentials.json" ]]; then
-  log "OK    shared       ~/.claude/.credentials.json"
-  log "INFO  Claude auth  role seats may fork and expire this login; prefer: claude setup-token, saved to $claude_token_file (chmod 600)"
 else
-  log "WARN  shared       ~/.claude/.credentials.json is missing; log in once with: claude-room lead"
-  warnings=$((warnings + 1))
+  # Each seat owns its login; shared logins race on refresh-token rotation.
+  claude_runtime_root="${CLAUDE_ROOM_RUNTIME_ROOT:-$HOME/.claude-runtime}"
+  for role in supervisor lead peer; do
+    seat_status=$(python3 - "$claude_runtime_root/$role/.credentials.json" <<'PY'
+import json, os, sys, time
+path = sys.argv[1]
+if os.path.islink(path):
+    print("WARN still linked to the shared operator login"); sys.exit()
+try:
+    oauth = json.load(open(path)).get("claudeAiOauth") or {}
+except (OSError, ValueError, AttributeError):
+    print("WARN not logged in"); sys.exit()
+expiry = oauth.get("refreshTokenExpiresAt")
+if oauth.get("loginEnded") or not oauth.get("refreshToken") or not isinstance(expiry, int):
+    print("WARN login ended"); sys.exit()
+days = (expiry / 1000 - time.time()) / 86400
+if days <= 0:
+    print("WARN login expired")
+elif days < 3:
+    print(f"WARN login expires in {days:.1f} days")
+else:
+    print(f"OK login valid for {days:.0f} more days")
+PY
+)
+    if [[ "$seat_status" == OK* ]]; then
+      log "OK    Claude auth  $role: ${seat_status#OK }"
+    else
+      log "WARN  Claude auth  $role: ${seat_status#WARN }; run in a terminal: claude-room $role auth login"
+      warnings=$((warnings + 1))
+    fi
+  done
 fi
 
 npm_version=$(npm --version 2>/dev/null || true)

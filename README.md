@@ -16,7 +16,7 @@ Paseo provider claude-supervisor / claude-lead / claude-peer
   -> Claude Code (Agent SDK)
 ```
 
-This repository deliberately does **not** own `~/.codex` or `~/.claude`. Each operator installs and authenticates Codex and Claude Code independently. `codex-room-sync` reads the operator's existing `~/.codex/config.toml` as its base and shares their auth, skills, plugins, and global `AGENTS.md` by symlink. Hooks are shared only when `hooks.json` exists. `claude-room-sync` merges the operator's `~/.claude/settings.json` with the role's `<role>.claude.json` overlay, writes the role instructions as the runtime `CLAUDE.md` (the Lead from `lead.claude.md`; Supervisor and Peer from the `developer_instructions` of their Codex overlay, so both seats share one contract) (importing an operator `~/.claude/CLAUDE.md` when present), and shares `.credentials.json`, `skills`, `plugins`, and `commands` by symlink when they exist. The daily `claude` CLI keeps using `~/.claude` unchanged.
+This repository deliberately does **not** own `~/.codex` or `~/.claude`. Each operator installs and authenticates Codex and Claude Code independently. `codex-room-sync` reads the operator's existing `~/.codex/config.toml` as its base and shares their auth, skills, plugins, and global `AGENTS.md` by symlink. Hooks are shared only when `hooks.json` exists. `claude-room-sync` merges the operator's `~/.claude/settings.json` with the role's `<role>.claude.json` overlay, writes the role instructions as the runtime `CLAUDE.md` (the Lead from `lead.claude.md`; Supervisor and Peer from the `developer_instructions` of their Codex overlay, so both seats share one contract) (importing an operator `~/.claude/CLAUDE.md` when present), and shares `skills`, `plugins`, and `commands` by symlink when they exist; each seat keeps its own claude.ai login (see [Claude seat login](#claude-seat-login)). The daily `claude` CLI keeps using `~/.claude` unchanged.
 
 ## What gets installed
 
@@ -235,23 +235,29 @@ knows which account is paying.
 
 ### Claude seat login
 
-An interactive Claude login is per config dir: when a seat refreshes it, the
-seat keeps a private copy that later expires on its own ("this login reached
-its time limit"). Give all Claude seats one long-lived token instead:
+Each Claude seat has its own claude.ai login in
+`~/.claude-runtime/<role>/.credentials.json`. Log in once per seat, in a
+terminal:
 
 ```bash
-claude setup-token                      # copy the printed sk-ant-oat01-... token
-mkdir -p ~/.config/claude-room && chmod 700 ~/.config/claude-room
-install -m 600 /dev/null ~/.config/claude-room/oauth-token
-$EDITOR ~/.config/claude-room/oauth-token   # paste the token, save
-rm -f ~/.claude-runtime/*/.credentials.json # drop stale per-seat logins
+claude-room supervisor auth login
+claude-room lead auth login
+claude-room peer auth login
 ```
 
-`claude-room` exports it as `CLAUDE_CODE_OAUTH_TOKEN` (an existing value in the
-environment wins), refuses a token file that is a symlink, empty, or readable
-by others, and never prints it. Override the path with
-`CLAUDE_ROOM_OAUTH_TOKEN_FILE`. Without the file, seats fall back to the
-symlinked `~/.claude/.credentials.json`.
+Seats must not share one login: OAuth refresh tokens rotate, and Claude Code
+serialises refreshes only within one config dir, so seats sharing a login race
+when the access token expires and the loser's login dies ("this login reached
+its time limit"). `claude-room-sync` therefore never links
+`~/.claude/.credentials.json` and drops a legacy link. A login lasts about 30
+days; `scripts/doctor` shows how long each seat has left and warns three days
+ahead. Restart open seats in Paseo after a login.
+
+`claude-room` also honours a `claude setup-token` token in
+`~/.config/claude-room/oauth-token` (mode `600`, override with
+`CLAUDE_ROOM_OAUTH_TOKEN_FILE`) or an existing `CLAUDE_CODE_OAUTH_TOKEN`. Such a
+token only carries inference scope: seats then lose claude.ai connectors (Google
+Sheets/Drive/Docs, AWS, ...), so use it only for seats that need none.
 
 The lower-level scripts are maintenance interfaces used by the public
 lifecycle and are not alternate fresh-install commands. See

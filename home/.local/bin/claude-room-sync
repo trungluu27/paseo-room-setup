@@ -34,10 +34,12 @@ NATIVE_AGENT_TOOLS = (
     "CronCreate",
     "ScheduleWakeup",
 )
-OPTIONAL_SHARED_CLAUDE_RESOURCES = (".credentials.json", "skills", "plugins", "commands")
-# A token refresh may rewrite the shared credentials file in place of the link.
-# The role then keeps its own login instead of failing every launch.
-ROLE_OWNABLE_RESOURCES = (".credentials.json",)
+OPTIONAL_SHARED_CLAUDE_RESOURCES = ("skills", "plugins", "commands")
+# Each seat keeps its own claude.ai login (`claude-room <role> auth login`).
+# OAuth refresh tokens rotate, and Claude Code serialises refreshes only within
+# one config dir: seats sharing a login race at expiry and the loser's login
+# dies. Sync therefore never shares credentials and drops a legacy link.
+CREDENTIALS = ".credentials.json"
 
 
 def resolved_path(env_name: str, default: pathlib.Path) -> pathlib.Path:
@@ -155,16 +157,20 @@ def shared_claude_resources(claude_shared: pathlib.Path) -> tuple[str, ...]:
 
 def preflight_link(runtime: pathlib.Path, name: str) -> None:
     path = runtime / name
-    if path.exists() and not path.is_symlink() and name not in ROLE_OWNABLE_RESOURCES:
+    if path.exists() and not path.is_symlink():
         raise SystemExit(f"refusing to replace non-symlink runtime path: {path}")
+
+
+def drop_shared_credentials_link(runtime: pathlib.Path) -> None:
+    path = runtime / CREDENTIALS
+    if path.is_symlink():
+        path.unlink()
+        print(f"seat now needs its own login: claude-room {runtime.name} auth login", file=sys.stderr)
 
 
 def safe_link(runtime: pathlib.Path, name: str, target: pathlib.Path) -> None:
     path = runtime / name
     if path.is_symlink() and path.resolve() == target.resolve():
-        return
-    if path.exists() and not path.is_symlink():
-        print(f"keeping role-owned runtime file: {path}", file=sys.stderr)
         return
     if path.is_symlink():
         path.unlink()
@@ -214,6 +220,7 @@ def main() -> None:
     write_atomic(runtime / "CLAUDE.md", memory)
     for name in shared_resources:
         safe_link(runtime, name, paths["claude_shared"] / name)
+    drop_shared_credentials_link(runtime)
     # Claude Code reserves stdout for the SDK stream-json protocol. Keep sync
     # diagnostics on stderr so the launcher cannot corrupt the provider stream.
     print(runtime, file=sys.stderr)

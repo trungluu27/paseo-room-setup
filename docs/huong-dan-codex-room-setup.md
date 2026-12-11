@@ -25,14 +25,16 @@ Paseo provider claude-supervisor / claude-lead / claude-peer
     -> Claude Code với CLAUDE_CONFIG_DIR riêng
 ```
 
-Đăng nhập Claude cho các chỗ ngồi: login tương tác gắn với từng config dir, nên
-khi một role tự làm mới token nó giữ bản riêng rồi tự hết hạn ("this login
-reached its time limit"). Nên dùng một token dài hạn chung: chạy
-`claude setup-token`, lưu token vào `~/.config/claude-room/oauth-token` (quyền
-`600`), rồi xóa `~/.claude-runtime/*/.credentials.json`. `claude-room` sẽ export
-token đó thành `CLAUDE_CODE_OAUTH_TOKEN` cho mọi role (biến môi trường có sẵn
-được ưu tiên; đổi đường dẫn bằng `CLAUDE_ROOM_OAUTH_TOKEN_FILE`). Chi tiết ở
-mục "Claude seat login" trong README.
+Đăng nhập Claude cho các chỗ ngồi: mỗi role có login claude.ai riêng trong
+`~/.claude-runtime/<role>/.credentials.json`. Đăng nhập một lần cho từng role
+trong terminal: `claude-room supervisor auth login`, `claude-room lead auth login`,
+`claude-room peer auth login`, rồi khởi động lại các phiên trong Paseo. Không
+dùng chung một login: refresh token xoay vòng và Claude Code chỉ khóa việc làm
+mới trong cùng một config dir, nên các role dùng chung sẽ tranh nhau khi token
+hết hạn và role thua bị hỏng login. Mỗi login sống khoảng 30 ngày;
+`scripts/doctor` báo số ngày còn lại và cảnh báo trước 3 ngày. Token
+`claude setup-token` vẫn được hỗ trợ nhưng chỉ có quyền inference, role sẽ mất
+connector claude.ai. Chi tiết ở mục "Claude seat login" trong README.
 
 Có năm provider:
 

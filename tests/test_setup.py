@@ -1710,10 +1710,7 @@ class ClaudeRuntimeGenerationTests(unittest.TestCase):
                 memory = (runtime / "CLAUDE.md").read_text()
                 self.assertTrue(memory.startswith(expected))
                 self.assertIn("Native Claude Code subagents", memory)
-                self.assertEqual(
-                    (runtime / ".credentials.json").resolve(),
-                    (self.claude_home / ".credentials.json").resolve(),
-                )
+                self.assertFalse((runtime / ".credentials.json").exists())
                 self.assertEqual((runtime / "settings.json").stat().st_mode & 0o777, 0o600)
 
     def test_peer_and_lead_seats_carry_checkpoint_and_provider_handoff(self) -> None:
@@ -1761,6 +1758,28 @@ class ClaudeRuntimeGenerationTests(unittest.TestCase):
         for legacy_role in ("review", "harness"):
             rejected = subprocess.run([str(CLAUDE_LAUNCHER), legacy_role], env=env, capture_output=True, text=True)
             self.assertEqual(rejected.returncode, 2)
+
+    def test_each_seat_keeps_its_own_login_and_never_shares_the_operator_one(self) -> None:
+        runtime = self.runtime_root / "lead"
+        seat = runtime / ".credentials.json"
+        self.assertEqual(self.sync("lead").returncode, 0)
+        self.assertFalse(seat.exists())
+
+        # A legacy link to the operator login is dropped so seats cannot race it.
+        seat.symlink_to(self.claude_home / ".credentials.json")
+        result = self.sync("lead")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(seat.is_symlink() or seat.exists())
+        self.assertIn("claude-room lead auth login", result.stderr)
+        self.assertTrue((self.claude_home / ".credentials.json").exists())
+
+        # A seat's own login survives every sync untouched.
+        seat.write_text('{"claudeAiOauth": {"refreshToken": "SEAT_SECRET"}}')
+        result = self.sync("lead")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(seat.is_symlink())
+        self.assertIn("SEAT_SECRET", seat.read_text())
+        self.assertNotIn("SEAT_SECRET", result.stderr + result.stdout)
 
     def test_launcher_exports_long_lived_token_from_private_file(self) -> None:
         fake_claude = self.root / "claude-bin"
